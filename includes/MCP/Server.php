@@ -1,0 +1,3137 @@
+<?php
+namespace BCS_MCP\MCP;
+
+if ( ! defined( 'ABSPATH' ) ) { exit; }
+
+class Server {
+
+    const RATE_LIMIT = 60;
+
+    private $resolved_client_name = null;
+
+    /* ── DB table ──────────────────────────────────────────────────────── */
+
+    public static function create_log_table() {
+        global $wpdb;
+        $table           = $wpdb->prefix . 'bcs_mcp_logs';
+        $charset_collate = $wpdb->get_charset_collate();
+        require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+        dbDelta( "CREATE TABLE IF NOT EXISTS $table (
+            id bigint(20) NOT NULL AUTO_INCREMENT,
+            timestamp datetime DEFAULT CURRENT_TIMESTAMP NOT NULL,
+            mcp_server varchar(100) DEFAULT '' NOT NULL,
+            action varchar(255) DEFAULT '' NOT NULL,
+            request_data longtext DEFAULT NULL,
+            response_data longtext DEFAULT NULL,
+            status varchar(20) DEFAULT 'success' NOT NULL,
+            PRIMARY KEY  (id),
+            KEY action (action(191)),
+            KEY status (status),
+            KEY timestamp (timestamp)
+        ) $charset_collate;" );
+    }
+
+    /* ── REST entry points ─────────────────────────────────────────────── */
+
+    /**
+     * Shared "is this transport even allowed to run" gate — enforces the
+     * server enabled flag and the IP allowlist. Every transport (the main
+     * /mcp endpoint as well as the legacy /sse and /messages endpoints)
+     * must call this before doing any auth or dispatch work, otherwise a
+     * disabled server or an IP-restricted server can still be reached
+     * through the legacy routes.
+     *
+     * @return \WP_REST_Response|null Null when the request may proceed.
+     */
+    private function check_server_gate() {
+        $settings = get_option( 'bcs_mcp_settings', [] );
+        if ( empty( $settings['enabled'] ) ) {
+            return $this->json_response( [ 'error' => [ 'code' => -32001, 'message' => 'MCP server is disabled.' ] ], 503 );
+        }
+
+        if ( ! $this->check_ip_allowlist() ) {
+            return $this->json_response( [ 'error' => [ 'code' => -32001, 'message' => 'IP not allowed.' ] ], 403 );
+        }
+
+        return null;
+    }
+
+    public function handle_mcp( \WP_REST_Request $request ) {
+        $method = $request->get_method();
+
+        if ( 'OPTIONS' === $method ) {
+            return $this->options_response();
+        }
+
+        $gate = $this->check_server_gate();
+        if ( null !== $gate ) {
+            return $gate;
+        }
+
+        if ( 'DELETE' === $method ) { return $this->handle_delete_session( $request ); }
+        if ( 'GET'    === $method ) { return $this->handle_get_stream( $request ); }
+        if ( 'POST'   === $method ) { return $this->handle_post_message( $request ); }
+
+        return $this->json_response( [ 'error' => [ 'code' => -32001, 'message' => 'Method not allowed.' ] ], 405 );
+    }
+
+    public function handle_info( \WP_REST_Request $request ) {
+        return new \WP_REST_Response( [
+            'name'       => 'AI Connector',
+            'version'    => BCS_MCP_VERSION,
+            'mcp_url'    => rest_url( 'bcs-mcp/v1/mcp' ),
+            'spec'       => '2025-11-25',
+            'tools'      => count( $this->get_tools() ),
+        ] );
+    }
+
+    public function handle_legacy_sse( \WP_REST_Request $request ) {
+        $gate = $this->check_server_gate();
+        if ( null !== $gate ) {
+            return $gate;
+        }
+
+        $auth = $this->validate_auth( $request );
+        if ( is_wp_error( $auth ) ) {
+            $response = $this->json_response( [ 'error' => [ 'code' => -32001, 'message' => $auth->get_error_message() ] ], 401 );
+            $response->header( 'WWW-Authenticate', 'Bearer realm="AI Connector", resource_metadata="' . set_url_scheme( home_url( '/.well-known/oauth-protected-resource' ) ) . '"' );
+            return $response;
+        }
+        // Serve legacy SSE transport to any authenticated client (not just Claude).
+        header( 'Content-Type: text/event-stream' );
+        header( 'Cache-Control: no-cache' );
+        header( 'X-Accel-Buffering: no' ); // Prevent nginx from buffering the SSE stream.
+        // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+        echo 'data: ' . wp_json_encode( [ 'type' => 'endpoint', 'endpoint' => esc_url_raw( rest_url( 'bcs-mcp/v1/messages' ) ) ] ) . "\n\n";
+        ob_flush(); flush();
+        // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, Squiz.PHP.DiscouragedFunctions.Discouraged
+        @set_time_limit( 0 );
+        ignore_user_abort( true );
+        $started = time();
+        while ( ! connection_aborted() && ( time() - $started ) < 3600 ) {
+            // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+            echo ": keepalive\n\n";
+            ob_flush(); flush();
+            sleep( 15 );
+        }
+        exit;
+    }
+
+    public function handle_legacy_message( \WP_REST_Request $request ) {
+        return $this->handle_post_message( $request );
+    }
+
+    /* ── MCP method handlers ───────────────────────────────────────────── */
+
+    private function options_response() {
+        $response = new \WP_REST_Response( null, 204 );
+        $response->header( 'Allow', 'GET, POST, DELETE, OPTIONS' );
+        $response->header( 'Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS' );
+        $response->header( 'Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id' );
+        return $response;
+    }
+
+    private function handle_get_stream( \WP_REST_Request $request ) {
+        $auth = $this->validate_auth( $request );
+        if ( is_wp_error( $auth ) ) {
+            $response = $this->json_response( [
+                'error' => [ 'code' => -32001, 'message' => $auth->get_error_message() ],
+            ], 401 );
+            $response->header( 'WWW-Authenticate', 'Bearer realm="AI Connector", resource_metadata="' . set_url_scheme( home_url( '/.well-known/oauth-protected-resource' ) ) . '"' );
+            return $response;
+        }
+        return $this->json_response( [ 'error' => [ 'code' => -32001, 'message' => 'Use POST for JSON-RPC requests.' ] ], 405 );
+    }
+
+    private function handle_post_message( \WP_REST_Request $request ) {
+        $gate = $this->check_server_gate();
+        if ( null !== $gate ) {
+            return $gate;
+        }
+
+        if ( ! $this->check_rate_limit( $request ) ) {
+            return $this->json_response( [ 'error' => [ 'code' => -32029, 'message' => 'Rate limit exceeded. Max 60 requests/minute.' ] ], 429 );
+        }
+
+        $auth = $this->validate_auth( $request );
+        if ( is_wp_error( $auth ) ) {
+            $response = $this->json_response( [
+                'error' => [ 'code' => -32001, 'message' => $auth->get_error_message() ],
+            ], 401 );
+            $response->header( 'WWW-Authenticate', 'Bearer realm="AI Connector", resource_metadata="' . set_url_scheme( home_url( '/.well-known/oauth-protected-resource' ) ) . '"' );
+            return $response;
+        }
+
+        $body = $request->get_json_params();
+        if ( empty( $body ) ) {
+            return $this->json_response( [ 'jsonrpc' => '2.0', 'id' => null, 'error' => [ 'code' => -32700, 'message' => 'Parse error' ] ], 400 );
+        }
+
+        // Batch requests.
+        if ( isset( $body[0] ) ) {
+            $responses = [];
+            foreach ( $body as $single ) {
+                $responses[] = $this->dispatch_jsonrpc( $single, $request );
+            }
+            $responses = array_filter( $responses );
+            return $this->json_response( array_values( $responses ), 200 );
+        }
+
+        $result = $this->dispatch_jsonrpc( $body, $request );
+        if ( null === $result ) {
+            return new \WP_REST_Response( null, 204 );
+        }
+        $response = $this->json_response( $result, 200 );
+        // Per MCP 2025-11-25 spec: include Mcp-Session-Id in the initialize response header.
+        // Cursor and other clients use this header to track sessions across requests.
+        if ( isset( $result['result']['_meta']['sessionId'] ) ) {
+            $response->header( 'Mcp-Session-Id', sanitize_key( $result['result']['_meta']['sessionId'] ) );
+        }
+        return $response;
+    }
+
+    private function handle_delete_session( \WP_REST_Request $request ) {
+        $auth = $this->validate_auth( $request );
+        if ( is_wp_error( $auth ) ) {
+            $response = $this->json_response( [ 'error' => [ 'code' => -32001, 'message' => $auth->get_error_message() ] ], 401 );
+            $response->header( 'WWW-Authenticate', 'Bearer realm="AI Connector", resource_metadata="' . set_url_scheme( home_url( '/.well-known/oauth-protected-resource' ) ) . '"' );
+            return $response;
+        }
+        $session_id = $request->get_header( 'Mcp-Session-Id' );
+        if ( $session_id ) {
+            delete_transient( 'bcs_mcp_session_' . sanitize_key( $session_id ) );
+        }
+        return new \WP_REST_Response( null, 204 );
+    }
+
+    private function dispatch_jsonrpc( $body, $request ) {
+        $id     = $body['id'] ?? null;
+        $method = $body['method'] ?? '';
+        $params = $body['params'] ?? [];
+
+        if ( empty( $method ) ) {
+            return [ 'jsonrpc' => '2.0', 'id' => $id, 'error' => [ 'code' => -32600, 'message' => 'Invalid request' ] ];
+        }
+
+        // Notifications (no id) return null.
+        $is_notification = ! isset( $body['id'] );
+
+        try {
+            switch ( $method ) {
+                case 'initialize':
+                    $result = $this->handle_initialize( $params );
+                    break;
+                case 'notifications/initialized':
+                    return null;
+                case 'ping':
+                    $result = new \stdClass();
+                    break;
+                case 'tools/list':
+                    $raw_tools = $this->get_tools();
+                    foreach ( $raw_tools as &$_t ) {
+                        if ( isset( $_t['inputSchema'] ) ) {
+                            $_t['inputSchema'] = $this->normalize_json_schema( $_t['inputSchema'] );
+                        }
+                    }
+                    unset( $_t );
+                    $result = [ 'tools' => $raw_tools ];
+                    break;
+                case 'tools/call':
+                    $result = $this->handle_tool_call( $params, $request );
+                    break;
+                case 'resources/list':
+                    $result = [ 'resources' => $this->get_resources() ];
+                    break;
+                case 'resources/read':
+                    $result = $this->handle_resource_read( $params );
+                    break;
+                case 'prompts/list':
+                    $result = [ 'prompts' => $this->get_prompts() ];
+                    break;
+                case 'prompts/get':
+                    $result = $this->handle_prompt_get( $params );
+                    break;
+                default:
+                    if ( $is_notification ) { return null; }
+                    return [ 'jsonrpc' => '2.0', 'id' => $id, 'error' => [ 'code' => -32601, 'message' => 'Method not found: ' . esc_html( $method ) ] ];
+            }
+        } catch ( \Exception $e ) {
+            if ( $is_notification ) { return null; }
+            return [ 'jsonrpc' => '2.0', 'id' => $id, 'error' => [ 'code' => -32603, 'message' => $e->getMessage() ] ];
+        }
+
+        if ( $is_notification ) { return null; }
+        return [ 'jsonrpc' => '2.0', 'id' => $id, 'result' => $result ];
+    }
+
+    private function handle_initialize( $params ) {
+        $session_id = bin2hex( random_bytes( 16 ) );
+        set_transient( 'bcs_mcp_session_' . $session_id, [
+            'created'  => time(),
+            'protocol' => $params['protocolVersion'] ?? '2025-11-25',
+            'client'   => $params['clientInfo'] ?? [],
+        ], DAY_IN_SECONDS );
+
+        return [
+            'protocolVersion' => '2025-11-25',
+            'capabilities'    => [
+                'tools'     => [ 'listChanged' => false ],
+                'resources' => [ 'listChanged' => false ],
+                'prompts'   => [ 'listChanged' => false ],
+                'logging'   => new \stdClass(),
+            ],
+            'serverInfo' => [
+                'name'    => 'AI Connector',
+                'version' => BCS_MCP_VERSION,
+            ],
+            '_meta' => [ 'sessionId' => $session_id ],
+        ];
+    }
+
+    private function handle_tool_call( $params, $request ) {
+        $name = $params['name'] ?? '';
+        $args = $params['arguments'] ?? [];
+
+        if ( empty( $name ) ) {
+            throw new \Exception( 'Tool name is required.' );
+        }
+
+        $log_id = $this->log_tool_call( $name, $args );
+
+        try {
+            $result = $this->execute_tool( $name, $args );
+        } catch ( \Exception $e ) {
+            $this->finalize_tool_log( $log_id, 'error', [ 'error' => $e->getMessage() ] );
+            throw $e;
+        }
+
+        $this->finalize_tool_log( $log_id, 'success', $result );
+        do_action( 'bcs_mcp_tool_called', $name, $args, $result );
+
+        return [
+            'content' => [
+                [ 'type' => 'text', 'text' => wp_json_encode( $result, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES ) ],
+            ],
+        ];
+    }
+
+    /* ── Auth & Security ───────────────────────────────────────────────── */
+
+    private function validate_auth( $request ) {
+        $auth_header = $request->get_header( 'Authorization' );
+        if ( $auth_header && strpos( $auth_header, 'Bearer ' ) === 0 ) {
+            $token = substr( $auth_header, 7 );
+            return $this->validate_bearer_token( $token );
+        }
+        return new \WP_Error( 'unauthorized', 'Authentication required.' );
+    }
+
+    private function validate_bearer_token( $token ) {
+        $token_data = \BCS_MCP\OAuth\Token_Store::validate_token( $token );
+        if ( ! $token_data ) { return new \WP_Error( 'invalid_token', 'Invalid or expired bearer token.' ); }
+        wp_set_current_user( (int) $token_data['user_id'] );
+        if ( ! empty( $token_data['client_id'] ) ) {
+            $client = \BCS_MCP\OAuth\Token_Store::get_client( $token_data['client_id'] );
+            if ( $client && ! empty( $client['client_name'] ) ) {
+                $this->resolved_client_name = sanitize_text_field( $client['client_name'] );
+            }
+        }
+        return true;
+    }
+
+    private function check_rate_limit( $request ) {
+        $ip  = $this->get_client_ip();
+        $key = 'bcs_mcp_rl_' . md5( $ip );
+        $cnt = (int) get_transient( $key );
+        if ( $cnt >= self::RATE_LIMIT ) { return false; }
+        set_transient( $key, $cnt + 1, 60 );
+        return true;
+    }
+
+    /**
+     * Returns the IP address used for rate limiting and the IP allowlist.
+     *
+     * Deliberately uses only REMOTE_ADDR. Headers such as X-Forwarded-For
+     * are set by the connecting client itself unless a trusted reverse
+     * proxy overwrites them, so trusting them here would let any client
+     * spoof its way around the rate limiter and the IP allowlist by
+     * sending a different fake header value on every request.
+     */
+    private function get_client_ip() {
+        return isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '0.0.0.0';
+    }
+
+    /* ── Logging ───────────────────────────────────────────────────────── */
+
+    private function log_tool_call( $tool_name, $args ) {
+        global $wpdb;
+        $log_args = [];
+        $large_fields = [ 'content_base64', 'content', 'message', 'css' ];
+        if ( is_array( $args ) ) {
+            foreach ( $args as $key => $value ) {
+                if ( $this->is_sensitive_key( $key ) ) {
+                    $log_args[ $key ] = '[REDACTED]';
+                } elseif ( in_array( $key, $large_fields, true ) && is_string( $value ) && strlen( $value ) > 300 ) {
+                    $log_args[ $key ] = '[content truncated — ' . strlen( $value ) . ' chars]';
+                } else {
+                    $log_args[ $key ] = $value;
+                }
+            }
+        }
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+        $wpdb->insert(
+            $wpdb->prefix . 'bcs_mcp_logs',
+            [
+                'mcp_server'    => $this->detect_client(),
+                'action'        => sanitize_text_field( $tool_name ),
+                'request_data'  => wp_json_encode( empty( $log_args ) ? new \stdClass() : $log_args ),
+                'response_data' => null,
+                'status'        => 'pending',
+            ],
+            [ '%s', '%s', '%s', '%s', '%s' ]
+        );
+        return (int) $wpdb->insert_id;
+    }
+
+    private function finalize_tool_log( $log_id, $status, $result ) {
+        if ( ! $log_id ) return;
+        global $wpdb;
+        $response = wp_json_encode( $result );
+        if ( strlen( $response ) > 10000 ) {
+            $response = wp_json_encode( [ '_truncated' => true, 'size' => strlen( $response ) ] );
+        }
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+        $wpdb->update(
+            $wpdb->prefix . 'bcs_mcp_logs',
+            [ 'status' => $status, 'response_data' => $response ],
+            [ 'id' => $log_id ],
+            [ '%s', '%s' ],
+            [ '%d' ]
+        );
+    }
+
+    private function sanitize_elementor_data( $data ) {
+        if ( is_array( $data ) ) {
+            // Elementor's own editor requires the `unfiltered_html` capability before it
+            // will let a user save these two controls, because they're raw CSS / raw HTML
+            // attribute injection points. Tools here run without that gate, so the keys are
+            // stripped outright rather than merely escaped, at any nesting depth.
+            unset( $data['custom_css'], $data['custom_attributes'] );
+            return array_map( [ $this, 'sanitize_elementor_data' ], $data );
+        }
+        if ( is_string( $data ) ) {
+            return wp_kses_post( $data );
+        }
+        return $data;
+    }
+
+    /**
+     * Sanitizes an incoming ACF value according to the target field's type before
+     * it is saved, so callers can never smuggle raw <script>/event-handler markup
+     * into a plain text/select/etc. field, or an unescaped payload into a
+     * wysiwyg/textarea/repeater/group field.
+     */
+    private function sanitize_acf_value( $value, $field_type ) {
+        $plain_text_types = [ 'text', 'email', 'password', 'url', 'select', 'radio', 'button_group', 'color_picker', 'post_object', 'page_link', 'relationship', 'taxonomy', 'user', 'oembed', 'date_picker', 'date_time_picker', 'time_picker' ];
+
+        if ( in_array( $field_type, $plain_text_types, true ) ) {
+            return $this->map_acf_value_recursive( $value, 'sanitize_text_field' );
+        }
+
+        if ( in_array( $field_type, [ 'number', 'range' ], true ) ) {
+            return is_numeric( $value ) ? $value + 0 : $value;
+        }
+
+        if ( $field_type === 'true_false' ) {
+            return (bool) $value;
+        }
+
+        // wysiwyg, textarea, repeater, group, flexible_content, gallery, clone, and any
+        // unrecognized/custom field type: strip scripts and event-handler attributes but
+        // keep safe HTML intact.
+        return $this->map_acf_value_recursive( $value, 'wp_kses_post' );
+    }
+
+    private function map_acf_value_recursive( $value, $callback ) {
+        if ( is_array( $value ) ) {
+            return array_map( function( $v ) use ( $callback ) {
+                return $this->map_acf_value_recursive( $v, $callback );
+            }, $value );
+        }
+        if ( is_string( $value ) ) {
+            return call_user_func( $callback, $value );
+        }
+        return $value;
+    }
+
+    private function detect_client() {
+        // Prefer the name from OAuth Dynamic Client Registration (most reliable)
+        if ( $this->resolved_client_name ) {
+            $n = strtolower( $this->resolved_client_name );
+            if ( strpos( $n, 'claude' ) !== false || strpos( $n, 'anthropic' ) !== false ) return 'Claude';
+            if ( strpos( $n, 'chatgpt' ) !== false || strpos( $n, 'openai' ) !== false ) return 'ChatGPT';
+            if ( strpos( $n, 'cursor' ) !== false ) return 'Cursor';
+            if ( strpos( $n, 'windsurf' ) !== false ) return 'Windsurf';
+            if ( strpos( $n, 'gemini' ) !== false || strpos( $n, 'google' ) !== false ) return 'Gemini';
+            return $this->resolved_client_name;
+        }
+        $ua = isset( $_SERVER['HTTP_USER_AGENT'] ) ? strtolower( sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ) ) : '';
+        if ( strpos( $ua, 'claude' ) !== false || strpos( $ua, 'anthropic' ) !== false ) return 'Claude';
+        if ( strpos( $ua, 'chatgpt' ) !== false || strpos( $ua, 'openai' ) !== false ) return 'ChatGPT';
+        if ( strpos( $ua, 'cursor' ) !== false ) return 'Cursor';
+        if ( strpos( $ua, 'windsurf' ) !== false ) return 'Windsurf';
+        if ( strpos( $ua, 'gemini' ) !== false || strpos( $ua, 'google' ) !== false ) return 'Gemini';
+        if ( $ua ) {
+            $parts = explode( '/', $ua );
+            return ucfirst( trim( $parts[0] ) );
+        }
+        return 'Unknown';
+    }
+
+    /* ── Tool Definitions ──────────────────────────────────────────────── */
+
+    public function get_tools() {
+        $tools = [
+            // POSTS
+            [ 'name' => 'wp_get_posts', 'description' => 'List WordPress posts with optional filters.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_type' => [ 'type' => 'string' ], 'status' => [ 'type' => 'string' ], 'per_page' => [ 'type' => 'integer' ], 'search' => [ 'type' => 'string' ], 'author' => [ 'type' => 'integer' ], 'category_id' => [ 'type' => 'integer' ] ] ] ],
+            [ 'name' => 'wp_get_post', 'description' => 'Get a single WordPress post by ID.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ] ], 'required' => [ 'id' ] ] ],
+            [ 'name' => 'wp_create_post', 'description' => 'Create a new WordPress post or custom post type.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'title' => [ 'type' => 'string' ], 'content' => [ 'type' => 'string' ], 'status' => [ 'type' => 'string', 'enum' => [ 'draft', 'publish', 'private', 'pending', 'future' ] ], 'post_type' => [ 'type' => 'string' ], 'excerpt' => [ 'type' => 'string' ], 'author' => [ 'type' => 'integer' ], 'date' => [ 'type' => 'string' ] ], 'required' => [ 'title' ] ] ],
+            [ 'name' => 'wp_update_post', 'description' => 'Update an existing WordPress post.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'title' => [ 'type' => 'string' ], 'content' => [ 'type' => 'string' ], 'status' => [ 'type' => 'string' ], 'excerpt' => [ 'type' => 'string' ] ], 'required' => [ 'id' ] ] ],
+            [ 'name' => 'wp_delete_post', 'description' => 'Delete or trash a WordPress post.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'force' => [ 'type' => 'boolean' ] ], 'required' => [ 'id' ] ] ],
+            [ 'name' => 'wp_count_posts', 'description' => 'Count posts by type and status.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_type' => [ 'type' => 'string' ] ] ] ],
+            [ 'name' => 'wp_get_post_types', 'description' => 'List all registered post types.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
+            [ 'name' => 'wp_duplicate_post', 'description' => 'Duplicate a post as a draft.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ] ], 'required' => [ 'id' ] ] ],
+            [ 'name' => 'wp_schedule_post', 'description' => 'Schedule a post for future publishing.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'date' => [ 'type' => 'string', 'description' => 'ISO 8601 datetime, e.g. 2025-12-31T09:00:00' ] ], 'required' => [ 'id', 'date' ] ] ],
+            // PAGES
+            [ 'name' => 'wp_get_pages', 'description' => 'List WordPress pages.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer' ], 'search' => [ 'type' => 'string' ], 'parent' => [ 'type' => 'integer' ] ] ] ],
+            [ 'name' => 'wp_get_page', 'description' => 'Get a single page by ID.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ] ], 'required' => [ 'id' ] ] ],
+            [ 'name' => 'wp_create_page', 'description' => 'Create a new WordPress page.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'title' => [ 'type' => 'string' ], 'content' => [ 'type' => 'string' ], 'status' => [ 'type' => 'string' ], 'parent' => [ 'type' => 'integer' ] ], 'required' => [ 'title' ] ] ],
+            [ 'name' => 'wp_update_page', 'description' => 'Update an existing WordPress page.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'title' => [ 'type' => 'string' ], 'content' => [ 'type' => 'string' ], 'status' => [ 'type' => 'string' ] ], 'required' => [ 'id' ] ] ],
+            [ 'name' => 'wp_delete_page', 'description' => 'Delete or trash a WordPress page.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'force' => [ 'type' => 'boolean' ] ], 'required' => [ 'id' ] ] ],
+            // MEDIA
+            [ 'name' => 'wp_get_media', 'description' => 'List media library items.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer' ], 'mime_type' => [ 'type' => 'string' ] ] ] ],
+            [ 'name' => 'wp_get_media_item', 'description' => 'Get a single media item by ID.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ] ], 'required' => [ 'id' ] ] ],
+            [ 'name' => 'wp_upload_media_from_url', 'description' => 'Upload an image from a public URL to the media library.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'url' => [ 'type' => 'string' ], 'title' => [ 'type' => 'string' ], 'alt_text' => [ 'type' => 'string' ] ], 'required' => [ 'url' ] ] ],
+            [ 'name' => 'wp_upload_media', 'description' => 'Upload a file from base64-encoded content.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'filename' => [ 'type' => 'string' ], 'content_base64' => [ 'type' => 'string' ], 'title' => [ 'type' => 'string' ], 'alt_text' => [ 'type' => 'string' ] ], 'required' => [ 'filename', 'content_base64' ] ] ],
+            [ 'name' => 'wp_set_featured_image', 'description' => 'Set the featured image on a post using a media ID or URL.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'media_id' => [ 'type' => 'integer' ], 'image_url' => [ 'type' => 'string' ] ], 'required' => [ 'post_id' ] ] ],
+            [ 'name' => 'wp_update_media', 'description' => 'Update media item title, caption, alt text, or description.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'title' => [ 'type' => 'string' ], 'caption' => [ 'type' => 'string' ], 'alt_text' => [ 'type' => 'string' ], 'description' => [ 'type' => 'string' ] ], 'required' => [ 'id' ] ] ],
+            [ 'name' => 'wp_delete_media', 'description' => 'Delete a media item.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'force' => [ 'type' => 'boolean' ] ], 'required' => [ 'id' ] ] ],
+            [ 'name' => 'wp_count_media', 'description' => 'Count media items by MIME type.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
+            // TAXONOMIES & TERMS
+            [ 'name' => 'wp_get_categories', 'description' => 'List all categories.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer' ] ] ] ],
+            [ 'name' => 'wp_get_tags', 'description' => 'List all tags.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer' ] ] ] ],
+            [ 'name' => 'wp_get_taxonomies', 'description' => 'List all registered taxonomies.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
+            [ 'name' => 'wp_create_term', 'description' => 'Create a term in a taxonomy.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'taxonomy' => [ 'type' => 'string' ], 'name' => [ 'type' => 'string' ], 'slug' => [ 'type' => 'string' ], 'description' => [ 'type' => 'string' ], 'parent' => [ 'type' => 'integer' ] ], 'required' => [ 'taxonomy', 'name' ] ] ],
+            [ 'name' => 'wp_update_term', 'description' => 'Update a term.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'taxonomy' => [ 'type' => 'string' ], 'name' => [ 'type' => 'string' ], 'slug' => [ 'type' => 'string' ], 'description' => [ 'type' => 'string' ] ], 'required' => [ 'id', 'taxonomy' ] ] ],
+            [ 'name' => 'wp_delete_term', 'description' => 'Delete a term from a taxonomy.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'taxonomy' => [ 'type' => 'string' ] ], 'required' => [ 'id', 'taxonomy' ] ] ],
+            [ 'name' => 'wp_add_post_terms', 'description' => 'Add terms to a post.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'taxonomy' => [ 'type' => 'string' ], 'terms' => [ 'type' => 'array', 'items' => [ 'type' => 'integer' ] ] ], 'required' => [ 'post_id', 'taxonomy', 'terms' ] ] ],
+            [ 'name' => 'wp_count_terms', 'description' => 'Count terms in a taxonomy.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'taxonomy' => [ 'type' => 'string' ] ] ] ],
+            [ 'name' => 'wp_get_term_meta', 'description' => 'Get term meta.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'term_id' => [ 'type' => 'integer' ], 'key' => [ 'type' => 'string' ] ], 'required' => [ 'term_id' ] ] ],
+            [ 'name' => 'wp_update_term_meta', 'description' => 'Update term meta.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'term_id' => [ 'type' => 'integer' ], 'key' => [ 'type' => 'string' ], 'value' => [ ] ], 'required' => [ 'term_id', 'key', 'value' ] ] ],
+            [ 'name' => 'wp_delete_term_meta', 'description' => 'Delete term meta.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'term_id' => [ 'type' => 'integer' ], 'key' => [ 'type' => 'string' ] ], 'required' => [ 'term_id', 'key' ] ] ],
+            // COMMENTS
+            [ 'name' => 'wp_get_comments', 'description' => 'List comments.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'status' => [ 'type' => 'string' ], 'per_page' => [ 'type' => 'integer' ] ] ] ],
+            [ 'name' => 'wp_create_comment', 'description' => 'Create a new comment on a post.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'content' => [ 'type' => 'string' ], 'author' => [ 'type' => 'string' ], 'author_email' => [ 'type' => 'string' ] ], 'required' => [ 'post_id', 'content' ] ] ],
+            [ 'name' => 'wp_delete_comment', 'description' => 'Delete or trash a comment.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'force' => [ 'type' => 'boolean' ] ], 'required' => [ 'id' ] ] ],
+            [ 'name' => 'wp_get_pending_comments', 'description' => 'Get pending comments awaiting moderation.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'limit' => [ 'type' => 'integer' ], 'post_id' => [ 'type' => 'integer' ] ] ] ],
+            [ 'name' => 'wp_approve_comment', 'description' => 'Approve a pending comment.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'comment_id' => [ 'type' => 'integer' ] ], 'required' => [ 'comment_id' ] ] ],
+            [ 'name' => 'wp_spam_comment', 'description' => 'Mark a comment as spam.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'comment_id' => [ 'type' => 'integer' ] ], 'required' => [ 'comment_id' ] ] ],
+            [ 'name' => 'wp_trash_comment', 'description' => 'Trash a comment.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'comment_id' => [ 'type' => 'integer' ] ], 'required' => [ 'comment_id' ] ] ],
+            // USERS
+            [ 'name' => 'wp_get_users', 'description' => 'List WordPress users.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer' ], 'role' => [ 'type' => 'string' ] ] ] ],
+            [ 'name' => 'wp_get_user', 'description' => 'Get a single user by ID.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ] ], 'required' => [ 'id' ] ] ],
+            [ 'name' => 'wp_update_user', 'description' => 'Update an existing WordPress user\'s profile fields (email, name, display name). Use wp_assign_user_role to change roles.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'email' => [ 'type' => 'string' ], 'first_name' => [ 'type' => 'string' ], 'last_name' => [ 'type' => 'string' ], 'display_name' => [ 'type' => 'string' ] ], 'required' => [ 'id' ] ] ],
+            [ 'name' => 'wp_delete_user', 'description' => 'Delete a WordPress user.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'reassign' => [ 'type' => 'integer', 'description' => 'User ID to reassign posts to.' ] ], 'required' => [ 'id' ] ] ],
+            // UTILITY
+            [ 'name' => 'wp_send_email', 'description' => 'Send an email using wp_mail.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'to' => [ 'type' => 'string' ], 'subject' => [ 'type' => 'string' ], 'message' => [ 'type' => 'string' ], 'html' => [ 'type' => 'boolean' ] ], 'required' => [ 'to', 'subject', 'message' ] ] ],
+            [ 'name' => 'wp_list_cron_jobs', 'description' => 'List all scheduled WP-Cron jobs.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
+            // REUSABLE BLOCKS
+            [ 'name' => 'wp_get_reusable_blocks', 'description' => 'List reusable blocks (wp_block post type).', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer' ] ] ] ],
+            [ 'name' => 'wp_create_reusable_block', 'description' => 'Create a new reusable block.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'title' => [ 'type' => 'string' ], 'content' => [ 'type' => 'string' ] ], 'required' => [ 'title', 'content' ] ] ],
+            // POST META
+            [ 'name' => 'wp_get_post_meta', 'description' => 'Get post meta value(s).', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'key' => [ 'type' => 'string' ] ], 'required' => [ 'post_id' ] ] ],
+            [ 'name' => 'wp_update_post_meta', 'description' => 'Update a post meta value.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'key' => [ 'type' => 'string' ], 'value' => [ ] ], 'required' => [ 'post_id', 'key', 'value' ] ] ],
+            [ 'name' => 'wp_delete_post_meta', 'description' => 'Delete a post meta key.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'key' => [ 'type' => 'string' ] ], 'required' => [ 'post_id', 'key' ] ] ],
+            // SITE & SEARCH
+            [ 'name' => 'wp_get_site_info', 'description' => 'Get basic WordPress site information.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
+            [ 'name' => 'wp_search', 'description' => 'Search WordPress content.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'query' => [ 'type' => 'string' ], 'post_type' => [ 'type' => 'string' ] ], 'required' => [ 'query' ] ] ],
+            [ 'name' => 'wp_get_site_health', 'description' => 'Get basic WordPress site health info.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
+            // OPTIONS
+            [ 'name' => 'wp_get_option', 'description' => 'Get a WordPress option value (allowlisted).', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'name' => [ 'type' => 'string' ] ], 'required' => [ 'name' ] ] ],
+            [ 'name' => 'wp_get_plugin_settings', 'description' => 'Get a plugin\'s option values by slug.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'plugin_slug' => [ 'type' => 'string' ] ], 'required' => [ 'plugin_slug' ] ] ],
+            // MENUS
+            [ 'name' => 'wp_get_menus', 'description' => 'List all nav menus.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
+            [ 'name' => 'wp_get_menu_items', 'description' => 'List items in a nav menu.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'menu_id' => [ 'type' => 'integer' ] ], 'required' => [ 'menu_id' ] ] ],
+            [ 'name' => 'wp_create_menu_item', 'description' => 'Create a new menu item.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'menu_id' => [ 'type' => 'integer' ], 'title' => [ 'type' => 'string' ], 'url' => [ 'type' => 'string' ], 'parent_id' => [ 'type' => 'integer' ] ], 'required' => [ 'menu_id', 'title' ] ] ],
+            [ 'name' => 'wp_update_menu_item', 'description' => 'Update a menu item.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'menu_item_id' => [ 'type' => 'integer' ], 'title' => [ 'type' => 'string' ], 'url' => [ 'type' => 'string' ], 'position' => [ 'type' => 'integer' ] ], 'required' => [ 'menu_item_id' ] ] ],
+            [ 'name' => 'wp_delete_menu_item', 'description' => 'Delete a menu item.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'menu_item_id' => [ 'type' => 'integer' ] ], 'required' => [ 'menu_item_id' ] ] ],
+            [ 'name' => 'wp_reorder_menu_items', 'description' => 'Reorder menu items.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'menu_id' => [ 'type' => 'integer' ], 'item_order' => [ 'type' => 'array', 'items' => [ 'type' => 'integer' ] ] ], 'required' => [ 'menu_id', 'item_order' ] ] ],
+            // PLUGINS & THEMES
+            [ 'name' => 'wp_get_plugins', 'description' => 'List all installed plugins.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
+            [ 'name' => 'wp_get_themes', 'description' => 'List all installed themes.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
+            [ 'name' => 'wp_get_active_theme', 'description' => 'Get info about the active theme.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
+            [ 'name' => 'wp_get_theme_mods', 'description' => 'Get all theme mods for the active theme.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
+            [ 'name' => 'wp_get_custom_css', 'description' => 'Get the active theme\'s custom CSS.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'theme_slug' => [ 'type' => 'string' ] ] ] ],
+            // SEO
+            [ 'name' => 'wp_get_seo_meta', 'description' => 'Get SEO meta for a post (Yoast or Rank Math).', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ] ], 'required' => [ 'post_id' ] ] ],
+            [ 'name' => 'wp_update_seo_meta', 'description' => 'Update SEO meta for a post.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'title' => [ 'type' => 'string' ], 'description' => [ 'type' => 'string' ], 'focus_keyword' => [ 'type' => 'string' ], 'noindex' => [ 'type' => 'boolean' ] ], 'required' => [ 'post_id' ] ] ],
+            // PERMALINKS
+            [ 'name' => 'wp_get_permalink_structure', 'description' => 'Get the permalink structure.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
+            // REVISIONS
+            [ 'name' => 'wp_get_post_revisions', 'description' => 'List revisions for a post.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'limit' => [ 'type' => 'integer' ] ], 'required' => [ 'post_id' ] ] ],
+            [ 'name' => 'wp_restore_revision', 'description' => 'Restore a post to a previous revision.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'revision_id' => [ 'type' => 'integer' ] ], 'required' => [ 'revision_id' ] ] ],
+        ];
+
+        // ── USER META ──────────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_get_user_meta',    'description' => 'Get user meta value(s).', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'user_id' => [ 'type' => 'integer' ], 'key' => [ 'type' => 'string' ] ], 'required' => [ 'user_id' ] ] ];
+        $tools[] = [ 'name' => 'wp_update_user_meta', 'description' => 'Update a user meta value.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'user_id' => [ 'type' => 'integer' ], 'key' => [ 'type' => 'string' ], 'value' => [] ], 'required' => [ 'user_id', 'key', 'value' ] ] ];
+        $tools[] = [ 'name' => 'wp_delete_user_meta', 'description' => 'Delete a user meta key.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'user_id' => [ 'type' => 'integer' ], 'key' => [ 'type' => 'string' ] ], 'required' => [ 'user_id', 'key' ] ] ];
+
+        // ── MENU CRUD ──────────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_create_menu', 'description' => 'Create a new navigation menu.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'name' => [ 'type' => 'string' ] ], 'required' => [ 'name' ] ] ];
+        $tools[] = [ 'name' => 'wp_delete_menu', 'description' => 'Delete a navigation menu and all its items.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'menu_id' => [ 'type' => 'integer' ] ], 'required' => [ 'menu_id' ] ] ];
+
+        // ── COMMENT UPDATE ────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_update_comment', 'description' => 'Update a comment\'s content, author, or email.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'comment_id' => [ 'type' => 'integer' ], 'content' => [ 'type' => 'string' ], 'author' => [ 'type' => 'string' ], 'author_email' => [ 'type' => 'string' ] ], 'required' => [ 'comment_id' ] ] ];
+
+        // ── PAGE DUPLICATE ────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_duplicate_page', 'description' => 'Duplicate a page as a draft, copying its template and meta.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ] ], 'required' => [ 'id' ] ] ];
+
+        // ── POST FORMAT ───────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_get_post_format', 'description' => 'Get the format of a post (standard, aside, video, etc.).', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ] ], 'required' => [ 'post_id' ] ] ];
+        $tools[] = [ 'name' => 'wp_set_post_format', 'description' => 'Set the format of a post.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'format' => [ 'type' => 'string', 'enum' => [ 'standard', 'aside', 'chat', 'gallery', 'link', 'image', 'quote', 'status', 'video', 'audio' ] ] ], 'required' => [ 'post_id', 'format' ] ] ];
+
+        // ── PAGE TEMPLATE ─────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_get_page_template', 'description' => 'Get the page template assigned to a page, plus available templates.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'page_id' => [ 'type' => 'integer' ] ], 'required' => [ 'page_id' ] ] ];
+        $tools[] = [ 'name' => 'wp_set_page_template', 'description' => 'Set the page template for a page. Use "default" for the theme default.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'page_id' => [ 'type' => 'integer' ], 'template' => [ 'type' => 'string', 'description' => 'Template filename (e.g. page-full-width.php) or "default".' ] ], 'required' => [ 'page_id', 'template' ] ] ];
+
+        // ── TRANSIENTS ────────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_get_transient',    'description' => 'Get a WordPress transient value.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'key' => [ 'type' => 'string' ] ], 'required' => [ 'key' ] ] ];
+        $tools[] = [ 'name' => 'wp_set_transient',    'description' => 'Set a WordPress transient with an expiration.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'key' => [ 'type' => 'string' ], 'value' => [], 'expiration' => [ 'type' => 'integer', 'description' => 'TTL in seconds. 0 = no expiry.' ] ], 'required' => [ 'key', 'value' ] ] ];
+        $tools[] = [ 'name' => 'wp_delete_transient', 'description' => 'Delete a WordPress transient.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'key' => [ 'type' => 'string' ] ], 'required' => [ 'key' ] ] ];
+        $tools[] = [ 'name' => 'wp_flush_cache',      'description' => 'Flush the WordPress object cache.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+
+        // ── USER SESSIONS ─────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_get_user_sessions',     'description' => 'List all active sessions for a user.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'user_id' => [ 'type' => 'integer' ] ], 'required' => [ 'user_id' ] ] ];
+        $tools[] = [ 'name' => 'wp_destroy_user_sessions', 'description' => 'Destroy all sessions for a user, forcing re-login.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'user_id' => [ 'type' => 'integer' ] ], 'required' => [ 'user_id' ] ] ];
+
+        // ── BLOCK EDITOR ──────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_parse_blocks',      'description' => 'Parse a post\'s Gutenberg block structure. Returns block names, attributes, and nesting.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'content' => [ 'type' => 'string', 'description' => 'Raw block HTML to parse (optional; uses post_id content if omitted).' ] ] ] ];
+        $tools[] = [ 'name' => 'wp_get_block_patterns', 'description' => 'List all registered block patterns.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+
+        // ── CACHE PURGE ───────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_purge_cache', 'description' => 'Purge the full-page cache (WP Rocket, W3TC, LiteSpeed Cache, WP Super Cache, Autoptimize) and flush the WP object cache.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+
+        // ── WOOCOMMERCE ───────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wc_get_products',      'description' => 'List WooCommerce products. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer' ], 'status' => [ 'type' => 'string', 'enum' => [ 'any', 'publish', 'draft', 'private' ] ], 'category' => [ 'type' => 'string' ], 'search' => [ 'type' => 'string' ] ] ] ];
+        $tools[] = [ 'name' => 'wc_create_product',    'description' => 'Create a new WooCommerce product. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'name' => [ 'type' => 'string' ], 'type' => [ 'type' => 'string', 'enum' => [ 'simple', 'variable', 'grouped', 'external' ], 'description' => 'Product type. Defaults to simple.' ], 'status' => [ 'type' => 'string', 'enum' => [ 'publish', 'draft', 'private' ] ], 'regular_price' => [ 'type' => 'string' ], 'sale_price' => [ 'type' => 'string' ], 'description' => [ 'type' => 'string' ], 'short_description' => [ 'type' => 'string' ], 'sku' => [ 'type' => 'string' ], 'stock_quantity' => [ 'type' => 'integer' ], 'manage_stock' => [ 'type' => 'boolean' ] ], 'required' => [ 'name' ] ] ];
+        $tools[] = [ 'name' => 'wc_update_product',    'description' => 'Update a WooCommerce product. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'name' => [ 'type' => 'string' ], 'type' => [ 'type' => 'string', 'enum' => [ 'simple', 'variable', 'grouped', 'external' ], 'description' => 'Change product type. Updates the product_type taxonomy term.' ], 'status' => [ 'type' => 'string' ], 'regular_price' => [ 'type' => 'string' ], 'sale_price' => [ 'type' => 'string' ], 'description' => [ 'type' => 'string' ], 'short_description' => [ 'type' => 'string' ], 'sku' => [ 'type' => 'string' ], 'stock_quantity' => [ 'type' => 'integer' ], 'manage_stock' => [ 'type' => 'boolean' ] ], 'required' => [ 'id' ] ] ];
+        $tools[] = [ 'name' => 'wc_delete_product',    'description' => 'Delete a WooCommerce product. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'force' => [ 'type' => 'boolean' ] ], 'required' => [ 'id' ] ] ];
+        $tools[] = [ 'name' => 'wc_get_orders',        'description' => 'List WooCommerce orders. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer' ], 'status' => [ 'type' => 'string', 'description' => 'pending, processing, on-hold, completed, cancelled, refunded, failed, or any' ], 'customer_id' => [ 'type' => 'integer' ] ] ] ];
+        $tools[] = [ 'name' => 'wc_update_order_status', 'description' => 'Update the status of a WooCommerce order. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'order_id' => [ 'type' => 'integer' ], 'status' => [ 'type' => 'string', 'enum' => [ 'pending', 'processing', 'on-hold', 'completed', 'cancelled', 'refunded', 'failed' ] ], 'note' => [ 'type' => 'string' ] ], 'required' => [ 'order_id', 'status' ] ] ];
+        $tools[] = [ 'name' => 'wc_refund_order',      'description' => 'Create a refund for a WooCommerce order. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'order_id' => [ 'type' => 'integer' ], 'amount' => [ 'type' => 'string', 'description' => 'Refund amount (e.g. "9.99"). Omit for full order total.' ], 'reason' => [ 'type' => 'string' ] ], 'required' => [ 'order_id' ] ] ];
+        $tools[] = [ 'name' => 'wc_get_customers',     'description' => 'List WooCommerce customers. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer' ], 'search' => [ 'type' => 'string' ] ] ] ];
+        $tools[] = [ 'name' => 'wc_get_coupons',       'description' => 'List WooCommerce coupons. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer' ] ] ] ];
+        $tools[] = [ 'name' => 'wc_create_coupon',     'description' => 'Create a WooCommerce coupon. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'code' => [ 'type' => 'string' ], 'discount_type' => [ 'type' => 'string', 'enum' => [ 'percent', 'fixed_cart', 'fixed_product' ] ], 'amount' => [ 'type' => 'string' ], 'expiry_date' => [ 'type' => 'string', 'description' => 'YYYY-MM-DD' ], 'usage_limit' => [ 'type' => 'integer' ], 'individual_use' => [ 'type' => 'boolean' ], 'free_shipping' => [ 'type' => 'boolean' ] ], 'required' => [ 'code', 'discount_type', 'amount' ] ] ];
+        $tools[] = [ 'name' => 'wc_get_inventory',     'description' => 'Get stock levels for WooCommerce products. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'low_stock_only' => [ 'type' => 'boolean' ], 'per_page' => [ 'type' => 'integer' ] ] ] ];
+        $tools[] = [ 'name' => 'wc_update_stock',      'description' => 'Update stock quantity for a WooCommerce product. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'product_id' => [ 'type' => 'integer' ], 'stock_quantity' => [ 'type' => 'integer' ], 'operation' => [ 'type' => 'string', 'enum' => [ 'set', 'increase', 'decrease' ], 'description' => 'set = absolute value; increase/decrease = relative.' ] ], 'required' => [ 'product_id', 'stock_quantity' ] ] ];
+
+        // ── ADVANCED CUSTOM FIELDS ────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_get_acf_fields',       'description' => 'Get all ACF field values for a post. Requires Advanced Custom Fields.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ] ], 'required' => [ 'post_id' ] ] ];
+        $tools[] = [ 'name' => 'wp_update_acf_field',     'description' => 'Update a single ACF field value for a post. Requires Advanced Custom Fields.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'field_name' => [ 'type' => 'string' ], 'value' => [] ], 'required' => [ 'post_id', 'field_name', 'value' ] ] ];
+        $tools[] = [ 'name' => 'wp_get_acf_field_groups', 'description' => 'List all ACF field groups with their fields. Requires Advanced Custom Fields.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+
+        // ── GRAVITY FORMS ─────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'gf_get_forms',   'description' => 'List all Gravity Forms. Requires Gravity Forms plugin.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'active_only' => [ 'type' => 'boolean' ] ] ] ];
+        $tools[] = [ 'name' => 'gf_get_entries', 'description' => 'Get entries for a Gravity Forms form. Requires Gravity Forms plugin.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'form_id' => [ 'type' => 'integer' ], 'per_page' => [ 'type' => 'integer' ], 'status' => [ 'type' => 'string', 'enum' => [ 'active', 'spam', 'trash' ] ] ], 'required' => [ 'form_id' ] ] ];
+
+        // ── WOOCOMMERCE EXTENDED: VARIATIONS ─────────────────────────────
+        $tools[] = [ 'name' => 'wc_get_product_variations',  'description' => 'List all variations of a variable WooCommerce product. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'product_id' => [ 'type' => 'integer' ], 'per_page' => [ 'type' => 'integer', 'default' => 20 ] ], 'required' => [ 'product_id' ] ] ];
+        $tools[] = [ 'name' => 'wc_get_variation',           'description' => 'Get a single product variation by ID. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'product_id' => [ 'type' => 'integer' ], 'variation_id' => [ 'type' => 'integer' ] ], 'required' => [ 'product_id', 'variation_id' ] ] ];
+        $tools[] = [ 'name' => 'wc_create_variation',        'description' => 'Create a new variation on a variable WooCommerce product. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'product_id' => [ 'type' => 'integer' ], 'regular_price' => [ 'type' => 'string' ], 'sale_price' => [ 'type' => 'string' ], 'sku' => [ 'type' => 'string' ], 'stock_quantity' => [ 'type' => 'integer' ], 'manage_stock' => [ 'type' => 'boolean' ], 'attributes' => [ 'type' => 'array', 'description' => 'Array of {name, option} objects.', 'items' => [ 'type' => 'object' ] ] ], 'required' => [ 'product_id' ] ] ];
+        $tools[] = [ 'name' => 'wc_update_variation',        'description' => 'Update price, stock, status, or attributes on a WooCommerce product variation. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'product_id' => [ 'type' => 'integer' ], 'variation_id' => [ 'type' => 'integer' ], 'regular_price' => [ 'type' => 'string' ], 'sale_price' => [ 'type' => 'string' ], 'sku' => [ 'type' => 'string' ], 'stock_quantity' => [ 'type' => 'integer' ], 'manage_stock' => [ 'type' => 'boolean' ], 'status' => [ 'type' => 'string', 'enum' => [ 'publish', 'private' ] ], 'attributes' => [ 'type' => 'array', 'items' => [ 'type' => 'object' ] ] ], 'required' => [ 'product_id', 'variation_id' ] ] ];
+        $tools[] = [ 'name' => 'wc_delete_variation',        'description' => 'Delete a WooCommerce product variation. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'product_id' => [ 'type' => 'integer' ], 'variation_id' => [ 'type' => 'integer' ], 'force' => [ 'type' => 'boolean', 'description' => 'Permanently delete (true) or trash (false).' ] ], 'required' => [ 'product_id', 'variation_id' ] ] ];
+        $tools[] = [ 'name' => 'wc_batch_update_variations', 'description' => 'Bulk-update multiple variations on a variable WooCommerce product. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'product_id' => [ 'type' => 'integer' ], 'updates' => [ 'type' => 'array', 'description' => 'Array of {variation_id, regular_price?, sale_price?, stock_quantity?, manage_stock?, status?} objects.', 'items' => [ 'type' => 'object' ] ] ], 'required' => [ 'product_id', 'updates' ] ] ];
+
+        // ── WOOCOMMERCE EXTENDED: ATTRIBUTES ─────────────────────────────
+        $tools[] = [ 'name' => 'wc_get_product_attributes',  'description' => 'List all global WooCommerce product attributes. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'wc_create_product_attribute','description' => 'Create a new global WooCommerce product attribute. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'name' => [ 'type' => 'string' ], 'slug' => [ 'type' => 'string' ], 'type' => [ 'type' => 'string', 'enum' => [ 'select', 'text' ] ], 'order_by' => [ 'type' => 'string', 'enum' => [ 'menu_order', 'name', 'name_num', 'id' ] ], 'has_archives' => [ 'type' => 'boolean' ] ], 'required' => [ 'name' ] ] ];
+        $tools[] = [ 'name' => 'wc_get_attribute_terms',     'description' => 'List terms (values) for a WooCommerce global product attribute. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'attribute_id' => [ 'type' => 'integer' ] ], 'required' => [ 'attribute_id' ] ] ];
+        $tools[] = [ 'name' => 'wc_set_product_attributes',  'description' => 'Set attributes on a WooCommerce product. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'product_id' => [ 'type' => 'integer' ], 'attributes' => [ 'type' => 'array', 'description' => 'Array of {id?, name?, options[], visible, variation} objects. Use id for global taxonomy attributes, name for custom.', 'items' => [ 'type' => 'object' ] ] ], 'required' => [ 'product_id', 'attributes' ] ] ];
+
+        // ── WOOCOMMERCE EXTENDED: SINGLE ORDER + COUPON CRUD ─────────────
+        $tools[] = [ 'name' => 'wc_get_order',    'description' => 'Get full details of a single WooCommerce order including line items, billing, and shipping. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'order_id' => [ 'type' => 'integer' ] ], 'required' => [ 'order_id' ] ] ];
+        $tools[] = [ 'name' => 'wc_get_coupon',   'description' => 'Get details of a single WooCommerce coupon by ID or code. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'code' => [ 'type' => 'string', 'description' => 'Coupon code (used if id is not provided).' ] ] ] ];
+        $tools[] = [ 'name' => 'wc_update_coupon','description' => 'Update an existing WooCommerce coupon. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'code' => [ 'type' => 'string' ], 'discount_type' => [ 'type' => 'string', 'enum' => [ 'percent', 'fixed_cart', 'fixed_product' ] ], 'amount' => [ 'type' => 'string' ], 'expiry_date' => [ 'type' => 'string', 'description' => 'YYYY-MM-DD' ], 'usage_limit' => [ 'type' => 'integer' ], 'individual_use' => [ 'type' => 'boolean' ], 'free_shipping' => [ 'type' => 'boolean' ] ], 'required' => [ 'id' ] ] ];
+        $tools[] = [ 'name' => 'wc_delete_coupon','description' => 'Delete a WooCommerce coupon. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'force' => [ 'type' => 'boolean', 'description' => 'Permanently delete (true) or trash (false).' ] ], 'required' => [ 'id' ] ] ];
+
+        // ── ELEMENTOR ─────────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'elementor_list_templates',   'description' => 'List all saved Elementor templates. Requires Elementor plugin.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'type' => [ 'type' => 'string', 'enum' => [ 'page', 'section', 'container', 'popup' ], 'description' => 'Filter by template type.' ], 'per_page' => [ 'type' => 'integer' ] ] ] ];
+        $tools[] = [ 'name' => 'elementor_clone_page',       'description' => 'Clone a page or post and its Elementor data as a new draft. Requires Elementor plugin.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'page_id' => [ 'type' => 'integer' ] ], 'required' => [ 'page_id' ] ] ];
+        $tools[] = [ 'name' => 'elementor_get_page_outline', 'description' => 'Get the Elementor structure (sections/columns/widgets) of a page as a readable tree. Requires Elementor plugin.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'page_id' => [ 'type' => 'integer' ] ], 'required' => [ 'page_id' ] ] ];
+        $tools[] = [ 'name' => 'elementor_bulk_replace_text','description' => 'Find and replace text across all Elementor pages. Requires Elementor plugin.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'search' => [ 'type' => 'string' ], 'replace' => [ 'type' => 'string' ], 'post_ids' => [ 'type' => 'array', 'description' => 'Limit to specific page IDs. Empty = all Elementor pages.', 'items' => [ 'type' => 'integer' ] ] ], 'required' => [ 'search', 'replace' ] ] ];
+        $tools[] = [ 'name' => 'elementor_swap_image',       'description' => 'Replace one image URL with another across all Elementor pages. Requires Elementor plugin.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'old_url' => [ 'type' => 'string' ], 'new_url' => [ 'type' => 'string' ], 'new_id' => [ 'type' => 'integer', 'description' => 'Media library ID of the new image (optional metadata update).' ] ], 'required' => [ 'old_url', 'new_url' ] ] ];
+        $tools[] = [ 'name' => 'elementor_import_template',  'description' => 'Import an Elementor template from a JSON content string. Requires Elementor plugin.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'title' => [ 'type' => 'string' ], 'type' => [ 'type' => 'string', 'enum' => [ 'page', 'section', 'container' ] ], 'content' => [ 'type' => 'string', 'description' => 'JSON string of Elementor template data (the elements array).' ] ], 'required' => [ 'title', 'content' ] ] ];
+
+        // ── PLUGIN MANAGEMENT ─────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_activate_plugin',   'description' => 'Activate an installed WordPress plugin by its plugin file path.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'plugin' => [ 'type' => 'string', 'description' => 'Plugin file relative to wp-content/plugins, e.g. woocommerce/woocommerce.php.' ] ], 'required' => [ 'plugin' ] ] ];
+        $tools[] = [ 'name' => 'wp_deactivate_plugin', 'description' => 'Deactivate an active WordPress plugin by its plugin file path.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'plugin' => [ 'type' => 'string', 'description' => 'Plugin file relative to wp-content/plugins.' ] ], 'required' => [ 'plugin' ] ] ];
+
+        // ── USER ROLES ────────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_get_user_roles',    'description' => 'List all registered WordPress user roles and their capabilities.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'wp_assign_user_role',  'description' => 'Change a WordPress user\'s role.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'user_id' => [ 'type' => 'integer' ], 'role' => [ 'type' => 'string', 'description' => 'Role slug, e.g. editor, author, subscriber.' ] ], 'required' => [ 'user_id', 'role' ] ] ];
+        $tools[] = [ 'name' => 'wp_get_users_by_role', 'description' => 'List WordPress users filtered by a specific role.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'role' => [ 'type' => 'string' ], 'per_page' => [ 'type' => 'integer' ] ], 'required' => [ 'role' ] ] ];
+        $tools[] = [ 'name' => 'wp_reset_user_password','description' => 'Generate a password reset key and send the reset email to a user.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'user_id' => [ 'type' => 'integer' ] ], 'required' => [ 'user_id' ] ] ];
+
+        // ── MENU LOCATIONS ────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_get_nav_menu_locations',  'description' => 'List all registered theme menu locations and which menu is assigned to each.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'wp_assign_menu_to_location', 'description' => 'Assign a navigation menu to a registered theme location.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'menu_id' => [ 'type' => 'integer' ], 'location' => [ 'type' => 'string', 'description' => 'Theme location slug.' ] ], 'required' => [ 'menu_id', 'location' ] ] ];
+
+        // ── WIDGETS ───────────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_get_registered_sidebars', 'description' => 'List all registered WordPress widget areas (sidebars).', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'wp_get_sidebar_widgets',     'description' => 'Get the widgets currently active in a specific sidebar/widget area.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'sidebar_id' => [ 'type' => 'string', 'description' => 'Sidebar ID, e.g. sidebar-1 or footer-1.' ] ], 'required' => [ 'sidebar_id' ] ] ];
+
+        // ── BULK POST + PASSWORD ──────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_bulk_trash_posts',  'description' => 'Trash multiple posts by their IDs in a single call.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_ids' => [ 'type' => 'array', 'items' => [ 'type' => 'integer' ] ] ], 'required' => [ 'post_ids' ] ] ];
+        $tools[] = [ 'name' => 'wp_set_post_password', 'description' => 'Set or clear the password on a post. Pass empty string to remove the password.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'password' => [ 'type' => 'string', 'description' => 'New password. Pass empty string to clear.' ] ], 'required' => [ 'post_id' ] ] ];
+
+        // ── MEDIA EXTENDED ────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_get_image_sizes',         'description' => 'List all registered WordPress image sizes with their dimensions and crop settings.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'wp_regenerate_thumbnails',   'description' => 'Regenerate image thumbnails for one attachment or all images (limited by per_page).', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'attachment_id' => [ 'type' => 'integer', 'description' => 'Specific media ID. Omit to regenerate all.' ], 'per_page' => [ 'type' => 'integer', 'description' => 'Max items when regenerating all. Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'wp_get_attachment_metadata', 'description' => 'Get full metadata for a media attachment: dimensions, alt text, EXIF data, all generated sizes.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'attachment_id' => [ 'type' => 'integer' ] ], 'required' => [ 'attachment_id' ] ] ];
+
+        // ── DEVELOPER UTILITIES ───────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_flush_rewrite_rules',    'description' => 'Flush and regenerate WordPress rewrite rules (equivalent to saving Permalinks settings).', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'hard' => [ 'type' => 'boolean', 'description' => 'Hard flush also regenerates .htaccess. Default true.' ] ] ] ];
+        $tools[] = [ 'name' => 'wp_get_server_info',        'description' => 'Get PHP version, memory limits, upload size, WordPress version, and environment details.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'wp_get_database_size',      'description' => 'Get size in KB and row count for every WordPress database table.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'wp_optimize_tables',        'description' => 'Run OPTIMIZE TABLE on all WordPress database tables to reclaim space and reduce fragmentation.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'wp_run_shortcode',          'description' => 'Execute a WordPress shortcode string and return the rendered HTML output.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'shortcode' => [ 'type' => 'string', 'description' => 'Full shortcode string, e.g. [gallery ids="1,2,3"].' ] ], 'required' => [ 'shortcode' ] ] ];
+        $tools[] = [ 'name' => 'wp_search_replace_content', 'description' => 'Find and replace text across post content in bulk. Use dry_run:true to preview matches without saving.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'search' => [ 'type' => 'string' ], 'replace' => [ 'type' => 'string' ], 'post_type' => [ 'type' => 'string', 'description' => 'Limit to a post type slug. Default: all types.' ], 'dry_run' => [ 'type' => 'boolean', 'description' => 'Return matches without making changes.' ] ], 'required' => [ 'search', 'replace' ] ] ];
+        $tools[] = [ 'name' => 'wp_get_debug_log',          'description' => 'Read the last N lines from wp-content/debug.log. Requires WP_DEBUG_LOG to be enabled.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'lines' => [ 'type' => 'integer', 'description' => 'Lines to return from the end of the log. Default 50, max 200.' ] ] ] ];
+        $tools[] = [ 'name' => 'wp_get_post_statuses',      'description' => 'List all registered WordPress post statuses including custom ones added by plugins.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+
+        // ── WOOCOMMERCE: STORE SETUP + ANALYTICS ─────────────────────────
+        $tools[] = [ 'name' => 'wc_get_product_categories', 'description' => 'List WooCommerce product categories with product counts and thumbnails. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'wc_get_store_stats',        'description' => 'Get WooCommerce store statistics: total orders, revenue, products, and customers (all-time and last 30 days). Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'wc_get_order_notes',        'description' => 'List all notes and history for a specific WooCommerce order. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'order_id' => [ 'type' => 'integer' ] ], 'required' => [ 'order_id' ] ] ];
+        $tools[] = [ 'name' => 'wc_add_order_note',         'description' => 'Add a private or customer-visible note to a WooCommerce order. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'order_id' => [ 'type' => 'integer' ], 'note' => [ 'type' => 'string' ], 'customer_note' => [ 'type' => 'boolean', 'description' => 'True = visible to customer. Default false (private).' ] ], 'required' => [ 'order_id', 'note' ] ] ];
+        $tools[] = [ 'name' => 'wc_get_shipping_zones',     'description' => 'List all WooCommerce shipping zones with their regions and shipping methods. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'wc_get_payment_gateways',   'description' => 'List all configured WooCommerce payment gateways and their enabled status. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'wc_get_tax_rates',          'description' => 'List all WooCommerce tax rates and classes. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+
+        return apply_filters( 'bcs_mcp_tools', $tools );
+    }
+
+    /* ── Tool Execution ────────────────────────────────────────────────── */
+
+    private function execute_tool( $name, $args ) {
+        // phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- exceptions are internal, never rendered as HTML
+        switch ( $name ) {
+
+            // ==================== POSTS ====================
+            case 'wp_get_posts':
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $q = [
+                    'post_type'      => sanitize_text_field( $args['post_type'] ?? 'post' ),
+                    'post_status'    => sanitize_text_field( $args['status'] ?? 'publish' ),
+                    'numberposts'    => min( intval( $args['per_page'] ?? 10 ), 100 ),
+                    'suppress_filters' => false,
+                ];
+                if ( ! empty( $args['search'] ) )      $q['s']         = sanitize_text_field( $args['search'] );
+                if ( ! empty( $args['author'] ) )       $q['author']    = intval( $args['author'] );
+                if ( ! empty( $args['category_id'] ) )  $q['cat']       = intval( $args['category_id'] );
+                $posts = get_posts( $q );
+                return array_map( function( $p ) {
+                    return [ 'id' => $p->ID, 'title' => $p->post_title, 'status' => $p->post_status, 'type' => $p->post_type, 'date' => $p->post_date, 'url' => get_permalink( $p ) ];
+                }, $posts );
+
+            case 'wp_get_post':
+                $post = get_post( intval( $args['id'] ) );
+                if ( ! $post ) throw new \Exception( 'Post not found.' );
+                if ( ! current_user_can( 'read_post', $post->ID ) ) throw new \Exception( 'Permission denied.' );
+                return [ 'id' => $post->ID, 'title' => $post->post_title, 'content' => $post->post_content, 'excerpt' => $post->post_excerpt, 'status' => $post->post_status, 'type' => $post->post_type, 'date' => $post->post_date, 'author' => $post->post_author, 'url' => get_permalink( $post ) ];
+
+            case 'wp_create_post':
+                if ( ! current_user_can( 'publish_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $cp_type = sanitize_text_field( $args['post_type'] ?? 'post' );
+                if ( $this->is_blocked_post_type( $cp_type ) ) throw new \Exception( "Creating posts of type '{$cp_type}' is not allowed." );
+                $data = [ 'post_title' => sanitize_text_field( $args['title'] ), 'post_status' => sanitize_text_field( $args['status'] ?? 'draft' ), 'post_type' => $cp_type ];
+                if ( isset( $args['content'] ) )  $data['post_content'] = wp_kses_post( $args['content'] );
+                if ( isset( $args['excerpt'] ) )  $data['post_excerpt'] = sanitize_text_field( $args['excerpt'] );
+                if ( isset( $args['author'] ) )   $data['post_author']  = intval( $args['author'] );
+                if ( isset( $args['date'] ) )     $data['post_date']    = sanitize_text_field( $args['date'] );
+                $id = wp_insert_post( $data, true );
+                if ( is_wp_error( $id ) ) throw new \Exception( esc_html( $id->get_error_message() ) );
+                return [ 'id' => $id, 'url' => get_permalink( $id ), 'message' => 'Post created.' ];
+
+            case 'wp_update_post':
+                $id = intval( $args['id'] );
+                $up_post = get_post( $id );
+                if ( ! $up_post ) throw new \Exception( 'Post not found.' );
+                if ( $this->is_blocked_post_type( $up_post->post_type ) ) throw new \Exception( "Editing posts of type '{$up_post->post_type}' is not allowed." );
+                if ( ! current_user_can( 'edit_post', $id ) ) throw new \Exception( 'Permission denied.' );
+                $data = [ 'ID' => $id ];
+                if ( isset( $args['title'] ) )   $data['post_title']   = sanitize_text_field( $args['title'] );
+                if ( isset( $args['content'] ) ) $data['post_content'] = wp_kses_post( $args['content'] );
+                if ( isset( $args['status'] ) )  $data['post_status']  = sanitize_text_field( $args['status'] );
+                if ( isset( $args['excerpt'] ) ) $data['post_excerpt'] = sanitize_text_field( $args['excerpt'] );
+                $result = wp_update_post( $data, true );
+                if ( is_wp_error( $result ) ) throw new \Exception( esc_html( $result->get_error_message() ) );
+                return [ 'id' => $id, 'message' => 'Post updated.' ];
+
+            case 'wp_delete_post':
+                $id = intval( $args['id'] );
+                if ( ! get_post( $id ) ) throw new \Exception( 'Post not found.' );
+                if ( ! current_user_can( 'delete_post', $id ) ) throw new \Exception( 'Permission denied.' );
+                $force  = ! empty( $args['force'] );
+                $result = wp_delete_post( $id, $force );
+                if ( ! $result ) throw new \Exception( 'Failed to delete post.' );
+                return [ 'message' => $force ? 'Post permanently deleted.' : 'Post moved to trash.' ];
+
+            case 'wp_count_posts':
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $type = sanitize_text_field( $args['post_type'] ?? 'post' );
+                return (array) wp_count_posts( $type );
+
+            case 'wp_get_post_types':
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $types = get_post_types( [ 'public' => true ], 'objects' );
+                return array_map( function( $t ) { return [ 'name' => $t->name, 'label' => $t->label, 'hierarchical' => $t->hierarchical ]; }, $types );
+
+            case 'wp_duplicate_post':
+                $id = intval( $args['id'] );
+                $post = get_post( $id );
+                if ( ! $post ) throw new \Exception( 'Post not found.' );
+                if ( $this->is_blocked_post_type( $post->post_type ) ) throw new \Exception( "Duplicating posts of type '{$post->post_type}' is not allowed." );
+                if ( ! current_user_can( 'edit_post', $id ) ) throw new \Exception( 'Permission denied.' );
+                $new_post = [
+                    'post_title'   => $post->post_title . ' (Copy)',
+                    'post_content' => $post->post_content,
+                    'post_excerpt' => $post->post_excerpt,
+                    'post_type'    => $post->post_type,
+                    'post_status'  => 'draft',
+                    'post_author'  => get_current_user_id(),
+                ];
+                $new_id = wp_insert_post( $new_post, true );
+                if ( is_wp_error( $new_id ) ) throw new \Exception( esc_html( $new_id->get_error_message() ) );
+                // Copy post meta.
+                $meta = get_post_meta( $id );
+                foreach ( $meta as $key => $values ) {
+                    if ( strpos( $key, '_' ) === 0 ) continue;
+                    foreach ( $values as $value ) { add_post_meta( $new_id, $key, maybe_unserialize( $value ) ); }
+                }
+                return [ 'id' => $new_id, 'message' => 'Post duplicated as draft.' ];
+
+            case 'wp_schedule_post':
+                $id = intval( $args['id'] );
+                $sp_post = get_post( $id );
+                if ( ! $sp_post ) throw new \Exception( 'Post not found.' );
+                if ( $this->is_blocked_post_type( $sp_post->post_type ) ) throw new \Exception( "Scheduling posts of type '{$sp_post->post_type}' is not allowed." );
+                if ( ! current_user_can( 'edit_post', $id ) ) throw new \Exception( 'Permission denied.' );
+                $date = sanitize_text_field( $args['date'] ?? '' );
+                if ( empty( $date ) ) throw new \Exception( 'date is required (ISO 8601).' );
+                $result = wp_update_post( [ 'ID' => $id, 'post_status' => 'future', 'post_date' => get_date_from_gmt( $date ) ], true );
+                if ( is_wp_error( $result ) ) throw new \Exception( esc_html( $result->get_error_message() ) );
+                return [ 'id' => $id, 'scheduled_for' => $date, 'message' => 'Post scheduled.' ];
+
+            // ==================== PAGES ====================
+            case 'wp_get_pages':
+                if ( ! current_user_can( 'edit_pages' ) ) throw new \Exception( 'Permission denied.' );
+                $q = [ 'post_type' => 'page', 'post_status' => 'any', 'numberposts' => min( intval( $args['per_page'] ?? 20 ), 100 ) ];
+                if ( ! empty( $args['search'] ) ) $q['s']           = sanitize_text_field( $args['search'] );
+                if ( ! empty( $args['parent'] ) ) $q['post_parent'] = intval( $args['parent'] );
+                $pages = get_posts( $q );
+                return array_map( function( $p ) { return [ 'id' => $p->ID, 'title' => $p->post_title, 'status' => $p->post_status, 'parent' => $p->post_parent, 'url' => get_permalink( $p ) ]; }, $pages );
+
+            case 'wp_get_page':
+                $page = get_post( intval( $args['id'] ) );
+                if ( ! $page || $page->post_type !== 'page' ) throw new \Exception( 'Page not found.' );
+                if ( ! current_user_can( 'read_post', $page->ID ) ) throw new \Exception( 'Permission denied.' );
+                return [ 'id' => $page->ID, 'title' => $page->post_title, 'content' => $page->post_content, 'status' => $page->post_status, 'parent' => $page->post_parent, 'url' => get_permalink( $page ) ];
+
+            case 'wp_create_page':
+                if ( ! current_user_can( 'publish_pages' ) ) throw new \Exception( 'Permission denied.' );
+                $data = [ 'post_title' => sanitize_text_field( $args['title'] ), 'post_type' => 'page', 'post_status' => sanitize_text_field( $args['status'] ?? 'draft' ) ];
+                if ( isset( $args['content'] ) ) $data['post_content'] = wp_kses_post( $args['content'] );
+                if ( isset( $args['parent'] ) )  $data['post_parent']  = intval( $args['parent'] );
+                $id = wp_insert_post( $data, true );
+                if ( is_wp_error( $id ) ) throw new \Exception( esc_html( $id->get_error_message() ) );
+                return [ 'id' => $id, 'url' => get_permalink( $id ), 'message' => 'Page created.' ];
+
+            case 'wp_update_page':
+                $id = intval( $args['id'] );
+                $page = get_post( $id );
+                if ( ! $page || $page->post_type !== 'page' ) throw new \Exception( 'Page not found.' );
+                if ( ! current_user_can( 'edit_post', $id ) ) throw new \Exception( 'Permission denied.' );
+                $data = [ 'ID' => $id ];
+                if ( isset( $args['title'] ) )   $data['post_title']   = sanitize_text_field( $args['title'] );
+                if ( isset( $args['content'] ) ) $data['post_content'] = wp_kses_post( $args['content'] );
+                if ( isset( $args['status'] ) )  $data['post_status']  = sanitize_text_field( $args['status'] );
+                $result = wp_update_post( $data, true );
+                if ( is_wp_error( $result ) ) throw new \Exception( esc_html( $result->get_error_message() ) );
+                return [ 'id' => $id, 'message' => 'Page updated.' ];
+
+            case 'wp_delete_page':
+                $id = intval( $args['id'] );
+                $page = get_post( $id );
+                if ( ! $page || $page->post_type !== 'page' ) throw new \Exception( 'Page not found.' );
+                if ( ! current_user_can( 'delete_post', $id ) ) throw new \Exception( 'Permission denied.' );
+                $result = wp_delete_post( $id, ! empty( $args['force'] ) );
+                if ( ! $result ) throw new \Exception( 'Failed to delete page.' );
+                return [ 'message' => 'Page deleted.' ];
+
+            // ==================== MEDIA ====================
+            case 'wp_get_media':
+                if ( ! current_user_can( 'upload_files' ) ) throw new \Exception( 'Permission denied.' );
+                $q = [ 'post_type' => 'attachment', 'numberposts' => min( intval( $args['per_page'] ?? 10 ), 100 ), 'post_status' => 'inherit' ];
+                if ( ! empty( $args['mime_type'] ) ) $q['post_mime_type'] = sanitize_text_field( $args['mime_type'] );
+                $media = get_posts( $q );
+                return array_map( function( $m ) { return [ 'id' => $m->ID, 'title' => $m->post_title, 'url' => wp_get_attachment_url( $m->ID ), 'mime_type' => $m->post_mime_type, 'alt' => get_post_meta( $m->ID, '_wp_attachment_image_alt', true ) ]; }, $media );
+
+            case 'wp_get_media_item':
+                $media = get_post( intval( $args['id'] ) );
+                if ( ! $media || $media->post_type !== 'attachment' ) throw new \Exception( 'Media not found.' );
+                if ( ! current_user_can( 'read_post', $media->ID ) ) throw new \Exception( 'Permission denied.' );
+                return [ 'id' => $media->ID, 'title' => $media->post_title, 'url' => wp_get_attachment_url( $media->ID ), 'mime_type' => $media->post_mime_type, 'alt' => get_post_meta( $media->ID, '_wp_attachment_image_alt', true ), 'caption' => $media->post_excerpt, 'description' => $media->post_content ];
+
+            case 'wp_upload_media_from_url':
+                if ( ! current_user_can( 'upload_files' ) ) throw new \Exception( 'Permission denied.' );
+                $url = esc_url_raw( trim( $args['url'] ?? '' ) );
+                if ( empty( $url ) ) throw new \Exception( 'url is required.' );
+                $id = $this->sideload_image_from_url( $url, $args['filename'] ?? '', $args['title'] ?? '', $args['caption'] ?? '', $args['alt_text'] ?? '' );
+                return [ 'id' => $id, 'url' => wp_get_attachment_url( $id ), 'message' => 'Image uploaded.' ];
+
+            case 'wp_upload_media':
+                if ( ! current_user_can( 'upload_files' ) ) throw new \Exception( 'Permission denied.' );
+                $filename = sanitize_file_name( $args['filename'] ?? '' );
+                $b64      = (string) ( $args['content_base64'] ?? '' );
+                if ( empty( $filename ) || empty( $b64 ) ) throw new \Exception( 'filename and content_base64 required.' );
+                if ( strpos( $b64, 'base64,' ) !== false ) { $b64 = substr( $b64, strpos( $b64, 'base64,' ) + 7 ); }
+                $bytes = base64_decode( $b64, true );
+                if ( $bytes === false ) throw new \Exception( 'content_base64 is not valid base64.' );
+                $id = $this->sideload_image_from_bytes( $bytes, $filename, $args['title'] ?? '', $args['caption'] ?? '', $args['alt_text'] ?? '' );
+                return [ 'id' => $id, 'url' => wp_get_attachment_url( $id ), 'message' => 'Image uploaded.' ];
+
+            case 'wp_set_featured_image':
+                $post_id = intval( $args['post_id'] ?? 0 );
+                if ( ! get_post( $post_id ) ) throw new \Exception( 'Post not found.' );
+                if ( ! current_user_can( 'edit_post', $post_id ) ) throw new \Exception( 'Permission denied.' );
+                if ( ! empty( $args['image_url'] ) ) {
+                    if ( ! current_user_can( 'upload_files' ) ) throw new \Exception( 'Permission denied.' );
+                    $media_id = $this->sideload_image_from_url( esc_url_raw( $args['image_url'] ), '', '', '', $args['alt_text'] ?? '' );
+                } else {
+                    $media_id = isset( $args['media_id'] ) ? intval( $args['media_id'] ) : -1;
+                    if ( $media_id < 0 ) throw new \Exception( 'Provide media_id or image_url.' );
+                }
+                $this->apply_featured_media( $post_id, $media_id );
+                return [ 'post_id' => $post_id, 'media_id' => $media_id, 'url' => $media_id > 0 ? wp_get_attachment_url( $media_id ) : null, 'message' => $media_id > 0 ? 'Featured image set.' : 'Featured image removed.' ];
+
+            case 'wp_update_media':
+                $mid   = intval( $args['id'] ?? 0 );
+                $media = $mid > 0 ? get_post( $mid ) : null;
+                if ( ! $media || $media->post_type !== 'attachment' ) throw new \Exception( 'Media not found.' );
+                if ( ! current_user_can( 'edit_post', $mid ) ) throw new \Exception( 'Permission denied.' );
+                $update = [ 'ID' => $mid ];
+                if ( isset( $args['title'] ) )       $update['post_title']   = sanitize_text_field( $args['title'] );
+                if ( isset( $args['caption'] ) )     $update['post_excerpt'] = sanitize_text_field( $args['caption'] );
+                if ( isset( $args['description'] ) ) $update['post_content'] = wp_kses_post( $args['description'] );
+                if ( count( $update ) > 1 ) { $r = wp_update_post( $update, true ); if ( is_wp_error( $r ) ) throw new \Exception( esc_html( $r->get_error_message() ) ); }
+                if ( isset( $args['alt_text'] ) ) update_post_meta( $mid, '_wp_attachment_image_alt', sanitize_text_field( $args['alt_text'] ) );
+                return [ 'id' => $mid, 'message' => 'Media updated.' ];
+
+            case 'wp_delete_media':
+                $mid   = intval( $args['id'] );
+                $media = $mid > 0 ? get_post( $mid ) : null;
+                if ( ! $media || $media->post_type !== 'attachment' ) throw new \Exception( 'Media not found.' );
+                if ( ! current_user_can( 'delete_post', $mid ) ) throw new \Exception( 'Permission denied.' );
+                $result = wp_delete_attachment( $mid, ! empty( $args['force'] ) );
+                if ( ! $result ) throw new \Exception( 'Failed to delete media.' );
+                return [ 'message' => 'Media deleted.' ];
+
+            case 'wp_count_media':
+                if ( ! current_user_can( 'upload_files' ) ) throw new \Exception( 'Permission denied.' );
+                return (array) wp_count_attachments();
+
+            // ==================== TAXONOMIES & TERMS ====================
+            case 'wp_get_categories':
+                if ( ! current_user_can( 'read' ) ) throw new \Exception( 'Permission denied.' );
+                $cats = get_categories( [ 'number' => min( intval( $args['per_page'] ?? 100 ), 100 ), 'hide_empty' => false ] );
+                return array_map( function( $c ) { return [ 'id' => $c->term_id, 'name' => $c->name, 'slug' => $c->slug, 'count' => $c->count, 'parent' => $c->parent ]; }, $cats );
+
+            case 'wp_get_tags':
+                if ( ! current_user_can( 'read' ) ) throw new \Exception( 'Permission denied.' );
+                $tags = get_tags( [ 'number' => min( intval( $args['per_page'] ?? 100 ), 100 ), 'hide_empty' => false ] );
+                return array_map( function( $t ) { return [ 'id' => $t->term_id, 'name' => $t->name, 'slug' => $t->slug, 'count' => $t->count ]; }, $tags ?: [] );
+
+            case 'wp_get_taxonomies':
+                if ( ! current_user_can( 'read' ) ) throw new \Exception( 'Permission denied.' );
+                $taxes = get_taxonomies( [], 'objects' );
+                return array_map( function( $t ) { return [ 'name' => $t->name, 'label' => $t->label, 'hierarchical' => $t->hierarchical, 'public' => $t->public ]; }, $taxes );
+
+            case 'wp_create_term':
+                $taxonomy = sanitize_text_field( $args['taxonomy'] );
+                if ( ! taxonomy_exists( $taxonomy ) ) throw new \Exception( 'Unknown taxonomy: ' . esc_html( $taxonomy ) );
+                $tax_obj        = get_taxonomy( $taxonomy );
+                $edit_terms_cap = $tax_obj && ! empty( $tax_obj->cap->edit_terms ) ? $tax_obj->cap->edit_terms : 'manage_categories';
+                if ( ! current_user_can( $edit_terms_cap ) ) throw new \Exception( 'Permission denied.' );
+                $term_args = [];
+                if ( ! empty( $args['description'] ) ) $term_args['description'] = sanitize_text_field( $args['description'] );
+                if ( ! empty( $args['slug'] ) )        $term_args['slug']        = sanitize_title( $args['slug'] );
+                if ( ! empty( $args['parent'] ) && $tax_obj && $tax_obj->hierarchical ) $term_args['parent'] = intval( $args['parent'] );
+                $result = wp_insert_term( sanitize_text_field( $args['name'] ), $taxonomy, $term_args );
+                if ( is_wp_error( $result ) ) throw new \Exception( esc_html( $result->get_error_message() ) );
+                return [ 'id' => $result['term_id'], 'taxonomy' => $taxonomy, 'message' => 'Term created.' ];
+
+            case 'wp_update_term':
+                $taxonomy = sanitize_text_field( $args['taxonomy'] );
+                if ( ! taxonomy_exists( $taxonomy ) ) throw new \Exception( 'Unknown taxonomy: ' . esc_html( $taxonomy ) );
+                $term_id = intval( $args['id'] );
+                if ( ! get_term( $term_id, $taxonomy ) ) throw new \Exception( 'Term not found.' );
+                if ( ! current_user_can( 'edit_term', $term_id ) ) throw new \Exception( 'Permission denied.' );
+                $update_args = [];
+                if ( isset( $args['name'] ) )        $update_args['name']        = sanitize_text_field( $args['name'] );
+                if ( isset( $args['slug'] ) )        $update_args['slug']        = sanitize_title( $args['slug'] );
+                if ( isset( $args['description'] ) ) $update_args['description'] = sanitize_text_field( $args['description'] );
+                $result = wp_update_term( $term_id, $taxonomy, $update_args );
+                if ( is_wp_error( $result ) ) throw new \Exception( esc_html( $result->get_error_message() ) );
+                return [ 'id' => $term_id, 'message' => 'Term updated.' ];
+
+            case 'wp_delete_term':
+                $taxonomy = sanitize_text_field( $args['taxonomy'] );
+                if ( ! taxonomy_exists( $taxonomy ) ) throw new \Exception( 'Unknown taxonomy: ' . esc_html( $taxonomy ) );
+                $term_id = intval( $args['id'] );
+                if ( ! get_term( $term_id, $taxonomy ) ) throw new \Exception( 'Term not found.' );
+                if ( ! current_user_can( 'delete_term', $term_id ) ) throw new \Exception( 'Permission denied.' );
+                $result = wp_delete_term( $term_id, $taxonomy );
+                if ( is_wp_error( $result ) ) throw new \Exception( esc_html( $result->get_error_message() ) );
+                if ( ! $result ) throw new \Exception( 'Failed to delete term.' );
+                return [ 'message' => 'Term deleted.' ];
+
+            case 'wp_add_post_terms':
+                $taxonomy = sanitize_text_field( $args['taxonomy'] );
+                if ( ! taxonomy_exists( $taxonomy ) ) throw new \Exception( 'Unknown taxonomy.' );
+                $post_id = intval( $args['post_id'] );
+                if ( ! get_post( $post_id ) ) throw new \Exception( 'Post not found.' );
+                if ( ! current_user_can( 'edit_post', $post_id ) ) throw new \Exception( 'Permission denied.' );
+                $result = wp_set_post_terms( $post_id, array_map( 'intval', $args['terms'] ), $taxonomy, true );
+                if ( is_wp_error( $result ) ) throw new \Exception( esc_html( $result->get_error_message() ) );
+                return [ 'message' => 'Terms added.' ];
+
+            case 'wp_count_terms':
+                if ( ! current_user_can( 'read' ) ) throw new \Exception( 'Permission denied.' );
+                $taxonomy = sanitize_text_field( $args['taxonomy'] ?? 'category' );
+                return [ 'taxonomy' => $taxonomy, 'count' => wp_count_terms( [ 'taxonomy' => $taxonomy, 'hide_empty' => false ] ) ];
+
+            case 'wp_get_term_meta':
+                $term_id = intval( $args['term_id'] );
+                if ( ! get_term( $term_id ) ) throw new \Exception( 'Term not found.' );
+                if ( ! current_user_can( 'manage_categories' ) ) throw new \Exception( 'Permission denied.' );
+                if ( ! empty( $args['key'] ) ) { return [ 'term_id' => $term_id, 'key' => sanitize_text_field( $args['key'] ), 'value' => get_term_meta( $term_id, sanitize_text_field( $args['key'] ), true ) ]; }
+                return [ 'term_id' => $term_id, 'meta' => (array) get_term_meta( $term_id ) ];
+
+            case 'wp_update_term_meta':
+                $term_id = intval( $args['term_id'] );
+                if ( ! get_term( $term_id ) ) throw new \Exception( 'Term not found.' );
+                if ( ! current_user_can( 'edit_term', $term_id ) ) throw new \Exception( 'Permission denied.' );
+                $meta_value = is_string( $args['value'] ) ? sanitize_textarea_field( $args['value'] ) : $args['value'];
+                update_term_meta( $term_id, sanitize_text_field( $args['key'] ), $meta_value );
+                return [ 'term_id' => $term_id, 'message' => 'Term meta updated.' ];
+
+            case 'wp_delete_term_meta':
+                $term_id = intval( $args['term_id'] );
+                if ( ! get_term( $term_id ) ) throw new \Exception( 'Term not found.' );
+                if ( ! current_user_can( 'edit_term', $term_id ) ) throw new \Exception( 'Permission denied.' );
+                delete_term_meta( $term_id, sanitize_text_field( $args['key'] ) );
+                return [ 'message' => 'Term meta deleted.' ];
+
+            // ==================== COMMENTS ====================
+            case 'wp_get_comments':
+                if ( ! current_user_can( 'read' ) ) throw new \Exception( 'Permission denied.' );
+                $comment_args = [ 'number' => min( intval( $args['per_page'] ?? 10 ), 100 ) ];
+                if ( ! empty( $args['post_id'] ) ) $comment_args['post_id'] = intval( $args['post_id'] );
+                if ( ! empty( $args['status'] ) ) {
+                    $status = sanitize_text_field( $args['status'] );
+                    if ( ! in_array( $status, [ 'approve' ], true ) && ! current_user_can( 'moderate_comments' ) ) throw new \Exception( 'Permission denied for comment status: ' . esc_html( $status ) );
+                    $comment_args['status'] = $status;
+                }
+                $comments = get_comments( $comment_args );
+                return array_map( function( $c ) { return [ 'id' => $c->comment_ID, 'post_id' => $c->comment_post_ID, 'author' => $c->comment_author, 'content' => $c->comment_content, 'date' => $c->comment_date, 'status' => $c->comment_approved ]; }, $comments );
+
+            case 'wp_create_comment':
+                if ( ! current_user_can( 'read' ) ) throw new \Exception( 'Permission denied.' );
+                $cpost = get_post( intval( $args['post_id'] ) );
+                if ( ! $cpost ) throw new \Exception( 'Post not found.' );
+                if ( 'open' !== $cpost->comment_status && ! current_user_can( 'edit_post', $cpost->ID ) ) throw new \Exception( 'Comments are closed on this post.' );
+                $comment_data = [ 'comment_post_ID' => $cpost->ID, 'comment_content' => sanitize_text_field( $args['content'] ), 'comment_author' => sanitize_text_field( $args['author'] ?? 'Anonymous' ), 'comment_author_email' => sanitize_email( $args['author_email'] ?? '' ) ];
+                $comment_data['comment_approved'] = wp_allow_comment( $comment_data );
+                $cid = wp_insert_comment( $comment_data );
+                if ( ! $cid ) throw new \Exception( 'Failed to create comment.' );
+                return [ 'id' => $cid, 'message' => 'Comment created.' ];
+
+            case 'wp_delete_comment':
+                $cid = intval( $args['id'] );
+                if ( ! get_comment( $cid ) ) throw new \Exception( 'Comment not found.' );
+                if ( ! current_user_can( 'edit_comment', $cid ) ) throw new \Exception( 'Permission denied.' );
+                $result = wp_delete_comment( $cid, ! empty( $args['force'] ) );
+                if ( ! $result ) throw new \Exception( 'Failed to delete comment.' );
+                return [ 'message' => 'Comment deleted.' ];
+
+            case 'wp_get_pending_comments':
+                if ( ! current_user_can( 'moderate_comments' ) ) throw new \Exception( 'Permission denied.' );
+                $limit = min( intval( $args['limit'] ?? 20 ), 100 );
+                $get_args = [ 'status' => 'hold', 'number' => $limit ];
+                if ( ! empty( $args['post_id'] ) ) $get_args['post_id'] = intval( $args['post_id'] );
+                $comments = get_comments( $get_args );
+                return array_map( function( $c ) { return [ 'id' => (int) $c->comment_ID, 'post_id' => (int) $c->comment_post_ID, 'post_title' => get_the_title( $c->comment_post_ID ), 'author' => $c->comment_author, 'content' => wp_strip_all_tags( $c->comment_content ), 'status' => 'pending', 'date' => $c->comment_date ]; }, $comments );
+
+            case 'wp_approve_comment':
+                if ( ! current_user_can( 'moderate_comments' ) ) throw new \Exception( 'Permission denied.' );
+                $cid    = intval( $args['comment_id'] );
+                $result = wp_set_comment_status( $cid, 'approve' );
+                if ( ! $result ) throw new \Exception( 'Failed to approve comment.' );
+                return [ 'comment_id' => $cid, 'new_status' => 'approved' ];
+
+            case 'wp_spam_comment':
+                if ( ! current_user_can( 'moderate_comments' ) ) throw new \Exception( 'Permission denied.' );
+                $cid    = intval( $args['comment_id'] );
+                $result = wp_set_comment_status( $cid, 'spam' );
+                if ( ! $result ) throw new \Exception( 'Failed to mark as spam.' );
+                return [ 'comment_id' => $cid, 'new_status' => 'spam' ];
+
+            case 'wp_trash_comment':
+                if ( ! current_user_can( 'moderate_comments' ) ) throw new \Exception( 'Permission denied.' );
+                $cid    = intval( $args['comment_id'] );
+                $result = wp_trash_comment( $cid );
+                if ( ! $result ) throw new \Exception( 'Failed to trash comment.' );
+                return [ 'comment_id' => $cid, 'new_status' => 'trash' ];
+
+            // ==================== USERS ====================
+            case 'wp_get_users':
+                if ( ! current_user_can( 'list_users' ) ) throw new \Exception( 'Permission denied.' );
+                $user_args = [ 'number' => min( intval( $args['per_page'] ?? 10 ), 100 ) ];
+                if ( ! empty( $args['role'] ) ) $user_args['role'] = sanitize_text_field( $args['role'] );
+                $users = get_users( $user_args );
+                return array_map( function( $u ) { return [ 'id' => $u->ID, 'display_name' => $u->display_name, 'roles' => $u->roles ]; }, $users );
+
+            case 'wp_get_user':
+                if ( ! current_user_can( 'list_users' ) ) throw new \Exception( 'Permission denied.' );
+                $user = get_user_by( 'ID', intval( $args['id'] ) );
+                if ( ! $user ) throw new \Exception( 'User not found.' );
+                return [ 'id' => $user->ID, 'display_name' => $user->display_name, 'roles' => $user->roles, 'registered' => $user->user_registered ];
+
+            case 'wp_update_user':
+                $uid  = intval( $args['id'] ?? 0 );
+                $user = get_user_by( 'ID', $uid );
+                if ( ! $user ) throw new \Exception( 'User not found.' );
+                if ( ! current_user_can( 'edit_user', $uid ) ) throw new \Exception( 'Permission denied.' );
+                $data = [ 'ID' => $uid ];
+                if ( isset( $args['email'] ) )        $data['user_email']    = sanitize_email( $args['email'] );
+                if ( isset( $args['display_name'] ) ) $data['display_name']  = sanitize_text_field( $args['display_name'] );
+                if ( isset( $args['first_name'] ) )   $data['first_name']    = sanitize_text_field( $args['first_name'] );
+                if ( isset( $args['last_name'] ) )    $data['last_name']     = sanitize_text_field( $args['last_name'] );
+                $result = wp_update_user( $data );
+                if ( is_wp_error( $result ) ) throw new \Exception( esc_html( $result->get_error_message() ) );
+                return [ 'id' => $uid, 'message' => 'User updated.' ];
+
+            case 'wp_delete_user':
+                $uid = intval( $args['id'] ?? 0 );
+                if ( ! get_user_by( 'ID', $uid ) ) throw new \Exception( 'User not found.' );
+                if ( ! current_user_can( 'delete_user', $uid ) ) throw new \Exception( 'Permission denied.' );
+                if ( $uid === get_current_user_id() ) throw new \Exception( 'Cannot delete the currently authenticated user.' );
+                require_once ABSPATH . 'wp-admin/includes/user.php';
+                $reassign = ! empty( $args['reassign'] ) ? intval( $args['reassign'] ) : null;
+                $result   = wp_delete_user( $uid, $reassign );
+                if ( ! $result ) throw new \Exception( 'Failed to delete user.' );
+                return [ 'message' => 'User deleted.' ];
+
+            // ==================== UTILITY ====================
+            case 'wp_send_email':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $to      = sanitize_email( $args['to'] ?? '' );
+                $subject = sanitize_text_field( $args['subject'] ?? '' );
+                $message = $args['message'] ?? '';
+                if ( empty( $to ) || empty( $subject ) || empty( $message ) ) throw new \Exception( 'to, subject, and message are required.' );
+                $headers = [];
+                if ( ! empty( $args['html'] ) ) {
+                    $headers[]  = 'Content-Type: text/html; charset=UTF-8';
+                } else {
+                    $message = sanitize_textarea_field( $message );
+                }
+                $sent = wp_mail( $to, $subject, $message, $headers );
+                return [ 'sent' => (bool) $sent, 'to' => $to, 'subject' => $subject ];
+
+            case 'wp_list_cron_jobs':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $crons  = _get_cron_array();
+                $jobs   = [];
+                if ( ! empty( $crons ) ) {
+                    foreach ( $crons as $timestamp => $cron ) {
+                        foreach ( $cron as $hook => $events ) {
+                            foreach ( $events as $key => $event ) {
+                                $jobs[] = [
+                                    'hook'      => $hook,
+                                    'next_run'  => gmdate( 'Y-m-d H:i:s', $timestamp ),
+                                    'schedule'  => $event['schedule'] ?? 'single',
+                                    'interval'  => $event['interval'] ?? null,
+                                    'args'      => $event['args'] ?? [],
+                                ];
+                            }
+                        }
+                    }
+                }
+                usort( $jobs, function( $a, $b ) { return strcmp( $a['next_run'], $b['next_run'] ); } );
+                return $jobs;
+
+            // ==================== REUSABLE BLOCKS ====================
+            case 'wp_get_reusable_blocks':
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $blocks = get_posts( [ 'post_type' => 'wp_block', 'post_status' => 'publish', 'numberposts' => min( intval( $args['per_page'] ?? 20 ), 100 ) ] );
+                return array_map( function( $b ) { return [ 'id' => $b->ID, 'title' => $b->post_title, 'content' => $b->post_content, 'date' => $b->post_date ]; }, $blocks );
+
+            case 'wp_create_reusable_block':
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $bid = wp_insert_post( [
+                    'post_title'   => sanitize_text_field( $args['title'] ),
+                    'post_content' => wp_kses_post( $args['content'] ),
+                    'post_type'    => 'wp_block',
+                    'post_status'  => 'publish',
+                ], true );
+                if ( is_wp_error( $bid ) ) throw new \Exception( esc_html( $bid->get_error_message() ) );
+                return [ 'id' => $bid, 'message' => 'Reusable block created.' ];
+
+            // ==================== POST META ====================
+            case 'wp_get_post_meta':
+                $post_id = intval( $args['post_id'] );
+                if ( ! get_post( $post_id ) ) throw new \Exception( 'Post not found.' );
+                if ( ! current_user_can( 'read_post', $post_id ) ) throw new \Exception( 'Permission denied.' );
+                if ( ! empty( $args['key'] ) ) { return [ 'key' => $args['key'], 'value' => get_post_meta( $post_id, sanitize_text_field( $args['key'] ), true ) ]; }
+                return get_post_meta( $post_id );
+
+            case 'wp_update_post_meta':
+                $post_id = intval( $args['post_id'] );
+                if ( ! get_post( $post_id ) ) throw new \Exception( 'Post not found.' );
+                if ( $this->is_blocked_post_type( get_post_type( $post_id ) ) ) throw new \Exception( 'Meta operations on this post type are not allowed.' );
+                if ( ! current_user_can( 'edit_post', $post_id ) ) throw new \Exception( 'Permission denied.' );
+                $meta_value = $args['value'];
+                if ( is_string( $meta_value ) ) $meta_value = sanitize_text_field( $meta_value );
+                elseif ( is_array( $meta_value ) ) $meta_value = array_map( 'sanitize_text_field', $meta_value );
+                $result = update_post_meta( $post_id, sanitize_text_field( $args['key'] ), $meta_value );
+                return [ 'message' => 'Post meta updated.', 'result' => $result ];
+
+            case 'wp_delete_post_meta':
+                $post_id = intval( $args['post_id'] );
+                if ( ! get_post( $post_id ) ) throw new \Exception( 'Post not found.' );
+                if ( $this->is_blocked_post_type( get_post_type( $post_id ) ) ) throw new \Exception( 'Meta operations on this post type are not allowed.' );
+                if ( ! current_user_can( 'edit_post', $post_id ) ) throw new \Exception( 'Permission denied.' );
+                $result = delete_post_meta( $post_id, sanitize_text_field( $args['key'] ) );
+                if ( ! $result ) throw new \Exception( 'Failed to delete post meta.' );
+                return [ 'message' => 'Post meta deleted.' ];
+
+            // ==================== SITE & SEARCH ====================
+            case 'wp_get_site_info':
+                if ( ! current_user_can( 'read' ) ) throw new \Exception( 'Permission denied.' );
+                return [ 'name' => get_bloginfo( 'name' ), 'description' => get_bloginfo( 'description' ), 'url' => home_url(), 'language' => get_locale(), 'timezone' => wp_timezone_string(), 'wp_version' => get_bloginfo( 'version' ) ];
+
+            case 'wp_search':
+                if ( ! current_user_can( 'read' ) ) throw new \Exception( 'Permission denied.' );
+                $posts = get_posts( [ 's' => sanitize_text_field( $args['query'] ), 'post_type' => sanitize_text_field( $args['post_type'] ?? 'any' ), 'numberposts' => 20 ] );
+                return array_map( function( $p ) { return [ 'id' => $p->ID, 'title' => $p->post_title, 'type' => $p->post_type, 'url' => get_permalink( $p ) ]; }, $posts );
+
+            case 'wp_get_site_health':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                return [
+                    'wp_version'      => get_bloginfo( 'version' ),
+                    'php_version'     => PHP_VERSION,
+                    'active_plugins'  => count( get_option( 'active_plugins', [] ) ),
+                    'active_theme'    => get_stylesheet(),
+                    'is_multisite'    => is_multisite(),
+                    'memory_limit'    => WP_MEMORY_LIMIT,
+                    'debug_mode'      => defined( 'WP_DEBUG' ) && WP_DEBUG,
+                    'ssl'             => is_ssl(),
+                    'uploads_dir'     => wp_upload_dir()['basedir'],
+                ];
+
+            // ==================== OPTIONS ====================
+            case 'wp_get_option':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $allowed = [ 'blogname', 'blogdescription', 'siteurl', 'home', 'admin_email', 'posts_per_page', 'date_format', 'time_format', 'timezone_string' ];
+                $name    = sanitize_text_field( $args['name'] );
+                if ( ! in_array( $name, $allowed, true ) ) throw new \Exception( 'Option not allowed: ' . esc_html( $name ) );
+                return [ 'name' => $name, 'value' => $this->redact_sensitive_keys( get_option( $name ) ) ];
+
+            case 'wp_get_plugin_settings':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $slug = sanitize_text_field( $args['plugin_slug'] ?? '' );
+                if ( empty( $slug ) ) throw new \Exception( 'plugin_slug required.' );
+                return [ 'slug' => $slug, 'options' => $this->find_plugin_options( $slug ) ];
+
+            // ==================== MENUS ====================
+            case 'wp_get_menus':
+                if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
+                $menus = wp_get_nav_menus();
+                return array_map( function( $m ) { return [ 'id' => $m->term_id, 'name' => $m->name, 'slug' => $m->slug ]; }, $menus );
+
+            case 'wp_get_menu_items':
+                if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
+                $items = wp_get_nav_menu_items( intval( $args['menu_id'] ) );
+                if ( ! $items ) return [];
+                return array_map( function( $i ) { return [ 'id' => $i->ID, 'title' => $i->title, 'url' => $i->url, 'parent' => $i->menu_item_parent, 'order' => $i->menu_order ]; }, $items );
+
+            case 'wp_create_menu_item':
+                if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
+                $menu_id = intval( $args['menu_id'] );
+                if ( ! wp_get_nav_menu_object( $menu_id ) ) throw new \Exception( 'Menu not found.' );
+                $item_args = [
+                    'menu-item-title'     => sanitize_text_field( $args['title'] ),
+                    'menu-item-url'       => esc_url_raw( $args['url'] ?? '' ),
+                    'menu-item-status'    => 'publish',
+                    'menu-item-type'      => 'custom',
+                    'menu-item-parent-id' => intval( $args['parent_id'] ?? 0 ),
+                    'menu-item-position'  => intval( $args['position'] ?? 0 ),
+                ];
+                $item_id = wp_update_nav_menu_item( $menu_id, 0, $item_args );
+                if ( is_wp_error( $item_id ) ) throw new \Exception( esc_html( $item_id->get_error_message() ) );
+                return [ 'menu_item_id' => (int) $item_id, 'menu_id' => $menu_id ];
+
+            case 'wp_update_menu_item':
+                if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
+                $item_id  = intval( $args['menu_item_id'] );
+                $existing = get_post( $item_id );
+                if ( ! $existing || $existing->post_type !== 'nav_menu_item' ) throw new \Exception( 'Menu item not found.' );
+                $menus   = wp_get_post_terms( $item_id, 'nav_menu', [ 'fields' => 'ids' ] );
+                $menu_id = ( ! empty( $menus ) && ! is_wp_error( $menus ) ) ? (int) $menus[0] : 0;
+                $overrides = [];
+                if ( isset( $args['title'] ) )     $overrides['menu-item-title']     = sanitize_text_field( $args['title'] );
+                if ( isset( $args['url'] ) )       $overrides['menu-item-url']       = esc_url_raw( $args['url'] );
+                if ( isset( $args['parent_id'] ) ) $overrides['menu-item-parent-id'] = intval( $args['parent_id'] );
+                if ( isset( $args['position'] ) )  $overrides['menu-item-position']  = intval( $args['position'] );
+                $merged = $this->build_safe_menu_item_args( $item_id, $overrides );
+                if ( is_wp_error( $merged ) ) throw new \Exception( esc_html( $merged->get_error_message() ) );
+                $result = wp_update_nav_menu_item( $menu_id, $item_id, $merged );
+                if ( is_wp_error( $result ) ) throw new \Exception( esc_html( $result->get_error_message() ) );
+                return [ 'menu_item_id' => $item_id, 'menu_id' => $menu_id ];
+
+            case 'wp_delete_menu_item':
+                if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
+                $item_id  = intval( $args['menu_item_id'] );
+                $existing = get_post( $item_id );
+                if ( ! $existing || $existing->post_type !== 'nav_menu_item' ) throw new \Exception( 'Menu item not found.' );
+                $result = wp_delete_post( $item_id, true );
+                if ( ! $result ) throw new \Exception( 'Failed to delete menu item.' );
+                return [ 'success' => true, 'menu_item_id' => $item_id ];
+
+            case 'wp_reorder_menu_items':
+                if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
+                $menu_id = intval( $args['menu_id'] );
+                if ( ! wp_get_nav_menu_object( $menu_id ) ) throw new \Exception( 'Menu not found.' );
+                $order    = $args['item_order'] ?? [];
+                $position = 1; $reordered = []; $skipped = [];
+                foreach ( $order as $iid ) {
+                    $iid    = intval( $iid );
+                    $merged = $this->build_safe_menu_item_args( $iid, [ 'menu-item-position' => $position ] );
+                    if ( is_wp_error( $merged ) ) { $skipped[] = [ 'menu_item_id' => $iid, 'reason' => $merged->get_error_message() ]; continue; }
+                    $r = wp_update_nav_menu_item( $menu_id, $iid, $merged );
+                    if ( is_wp_error( $r ) ) { $skipped[] = [ 'menu_item_id' => $iid, 'reason' => $r->get_error_message() ]; continue; }
+                    $reordered[] = $iid; $position++;
+                }
+                return [ 'success' => true, 'menu_id' => $menu_id, 'reordered' => count( $reordered ) ];
+
+            // ==================== PLUGINS & THEMES ====================
+            case 'wp_get_plugins':
+                if ( ! current_user_can( 'activate_plugins' ) ) throw new \Exception( 'Permission denied.' );
+                if ( ! function_exists( 'get_plugins' ) ) require_once ABSPATH . 'wp-admin/includes/plugin.php';
+                $plugins = get_plugins();
+                $active  = get_option( 'active_plugins', [] );
+                $result  = [];
+                foreach ( $plugins as $path => $data ) {
+                    $result[] = [ 'name' => $data['Name'], 'version' => $data['Version'], 'active' => in_array( $path, $active, true ), 'author' => $data['Author'] ];
+                }
+                return $result;
+
+            case 'wp_get_themes':
+                if ( ! current_user_can( 'switch_themes' ) ) throw new \Exception( 'Permission denied.' );
+                $themes = wp_get_themes(); $active = get_stylesheet(); $result = [];
+                foreach ( $themes as $slug => $theme ) {
+                    $result[] = [ 'name' => $theme->get( 'Name' ), 'version' => $theme->get( 'Version' ), 'active' => $slug === $active, 'author' => $theme->get( 'Author' ) ];
+                }
+                return $result;
+
+            case 'wp_get_active_theme':
+                if ( ! current_user_can( 'read' ) ) throw new \Exception( 'Permission denied.' );
+                $theme  = wp_get_theme();
+                $parent = $theme->parent();
+                return [ 'name' => $theme->get( 'Name' ), 'slug' => $theme->get_stylesheet(), 'version' => $theme->get( 'Version' ), 'author' => wp_strip_all_tags( (string) $theme->get( 'Author' ) ), 'description' => wp_strip_all_tags( (string) $theme->get( 'Description' ) ), 'parent_slug' => $parent ? $parent->get_stylesheet() : null ];
+
+            case 'wp_get_theme_mods':
+                if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
+                $mods = get_theme_mods();
+                return is_array( $mods ) ? $mods : [];
+
+            case 'wp_get_custom_css':
+                if ( ! current_user_can( 'read' ) ) throw new \Exception( 'Permission denied.' );
+                $slug = isset( $args['theme_slug'] ) ? sanitize_key( $args['theme_slug'] ) : get_stylesheet();
+                $post = wp_get_custom_css_post( $slug );
+                return [ 'css' => (string) wp_get_custom_css( $slug ), 'theme_slug' => $slug, 'post_id' => $post ? (int) $post->ID : 0 ];
+
+            // ==================== SEO ====================
+            case 'wp_get_seo_meta':
+                $post_id = intval( $args['post_id'] ?? 0 );
+                if ( ! get_post( $post_id ) ) throw new \Exception( 'Post not found.' );
+                if ( ! current_user_can( 'read_post', $post_id ) ) throw new \Exception( 'Permission denied.' );
+                $plugin = $this->detect_seo_plugin();
+                if ( 'yoast' === $plugin ) {
+                    return [ 'plugin' => 'yoast', 'post_id' => $post_id, 'title' => (string) get_post_meta( $post_id, '_yoast_wpseo_title', true ), 'description' => (string) get_post_meta( $post_id, '_yoast_wpseo_metadesc', true ), 'focus_keyword' => (string) get_post_meta( $post_id, '_yoast_wpseo_focuskw', true ), 'noindex' => get_post_meta( $post_id, '_yoast_wpseo_meta-robots-noindex', true ) === '1' ];
+                }
+                if ( 'rankmath' === $plugin ) {
+                    return [ 'plugin' => 'rankmath', 'post_id' => $post_id, 'title' => (string) get_post_meta( $post_id, 'rank_math_title', true ), 'description' => (string) get_post_meta( $post_id, 'rank_math_description', true ), 'focus_keyword' => (string) get_post_meta( $post_id, 'rank_math_focus_keyword', true ) ];
+                }
+                return [ 'plugin' => 'none', 'post_id' => $post_id, 'note' => 'No SEO plugin (Yoast SEO or Rank Math) detected.' ];
+
+            case 'wp_update_seo_meta':
+                $post_id = intval( $args['post_id'] ?? 0 );
+                if ( ! get_post( $post_id ) ) throw new \Exception( 'Post not found.' );
+                if ( ! current_user_can( 'edit_post', $post_id ) ) throw new \Exception( 'Permission denied.' );
+                $plugin = $this->detect_seo_plugin();
+                if ( 'none' === $plugin ) throw new \Exception( 'No SEO plugin active.' );
+                $field_map = 'yoast' === $plugin
+                    ? [ 'title' => '_yoast_wpseo_title', 'description' => '_yoast_wpseo_metadesc', 'focus_keyword' => '_yoast_wpseo_focuskw', 'og_title' => '_yoast_wpseo_opengraph-title', 'og_description' => '_yoast_wpseo_opengraph-description' ]
+                    : [ 'title' => 'rank_math_title', 'description' => 'rank_math_description', 'focus_keyword' => 'rank_math_focus_keyword' ];
+                $updated = [];
+                foreach ( $field_map as $arg_key => $meta_key ) {
+                    if ( array_key_exists( $arg_key, $args ) ) { $v = sanitize_text_field( (string) $args[ $arg_key ] ); update_post_meta( $post_id, $meta_key, $v ); $updated[ $arg_key ] = $v; }
+                }
+                return [ 'plugin' => $plugin, 'post_id' => $post_id, 'updated' => $updated ];
+
+            // ==================== PERMALINKS ====================
+            case 'wp_get_permalink_structure':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                return [ 'permalink_structure' => (string) get_option( 'permalink_structure', '' ), 'category_base' => (string) get_option( 'category_base', '' ), 'tag_base' => (string) get_option( 'tag_base', '' ) ];
+
+            // ==================== REVISIONS ====================
+            case 'wp_get_post_revisions':
+                $post_id = intval( $args['post_id'] ?? 0 );
+                if ( ! get_post( $post_id ) ) throw new \Exception( 'Post not found.' );
+                if ( ! current_user_can( 'read_post', $post_id ) ) throw new \Exception( 'Permission denied.' );
+                $limit     = min( intval( $args['limit'] ?? 20 ), 100 );
+                $revisions = wp_get_post_revisions( $post_id, [ 'number' => $limit ] );
+                return array_map( function( $r ) { return [ 'revision_id' => (int) $r->ID, 'parent_id' => (int) $r->post_parent, 'author_name' => get_the_author_meta( 'display_name', $r->post_author ), 'date' => $r->post_date, 'title' => $r->post_title ]; }, array_values( $revisions ) );
+
+            case 'wp_restore_revision':
+                $revision_id = intval( $args['revision_id'] ?? 0 );
+                $revision    = wp_get_post_revision( $revision_id );
+                if ( ! $revision ) throw new \Exception( 'Revision not found.' );
+                if ( $this->is_blocked_post_type( get_post_type( $revision->post_parent ) ) ) throw new \Exception( 'Restoring revisions for this post type is not allowed.' );
+                if ( ! current_user_can( 'edit_post', $revision->post_parent ) ) throw new \Exception( 'Permission denied.' );
+                $result = wp_restore_post_revision( $revision_id );
+                if ( ! $result ) throw new \Exception( 'Failed to restore revision.' );
+                return [ 'success' => true, 'parent_id' => (int) $revision->post_parent, 'restored_revision_id' => $revision_id ];
+
+            // ==================== USER META ====================
+            case 'wp_get_user_meta':
+                $uid = intval( $args['user_id'] );
+                if ( ! get_user_by( 'ID', $uid ) ) throw new \Exception( 'User not found.' );
+                if ( ! current_user_can( 'edit_user', $uid ) ) throw new \Exception( 'Permission denied.' );
+                if ( ! empty( $args['key'] ) ) {
+                    $key = sanitize_text_field( $args['key'] );
+                    return [ 'user_id' => $uid, 'key' => $key, 'value' => get_user_meta( $uid, $key, true ) ];
+                }
+                $raw = get_user_meta( $uid );
+                $out = [];
+                foreach ( $raw as $mk => $mv ) { $out[ $mk ] = count( $mv ) === 1 ? $mv[0] : $mv; }
+                return [ 'user_id' => $uid, 'meta' => $out ];
+
+            case 'wp_update_user_meta':
+                $uid = intval( $args['user_id'] );
+                if ( ! get_user_by( 'ID', $uid ) ) throw new \Exception( 'User not found.' );
+                if ( ! current_user_can( 'edit_user', $uid ) ) throw new \Exception( 'Permission denied.' );
+                $umk = sanitize_text_field( $args['key'] );
+                if ( in_array( $umk, [ 'user_pass', 'user_activation_key', 'session_tokens' ], true ) ) throw new \Exception( 'That meta key cannot be modified via this tool.' );
+                $umv = is_string( $args['value'] ) ? sanitize_text_field( $args['value'] ) : $args['value'];
+                update_user_meta( $uid, $umk, $umv );
+                return [ 'user_id' => $uid, 'key' => $umk, 'message' => 'User meta updated.' ];
+
+            case 'wp_delete_user_meta':
+                $uid = intval( $args['user_id'] );
+                if ( ! get_user_by( 'ID', $uid ) ) throw new \Exception( 'User not found.' );
+                if ( ! current_user_can( 'edit_user', $uid ) ) throw new \Exception( 'Permission denied.' );
+                $umk = sanitize_text_field( $args['key'] );
+                if ( in_array( $umk, [ 'user_pass', 'user_activation_key', 'session_tokens' ], true ) ) throw new \Exception( 'That meta key cannot be deleted via this tool.' );
+                delete_user_meta( $uid, $umk );
+                return [ 'user_id' => $uid, 'key' => $umk, 'message' => 'User meta deleted.' ];
+
+            // ==================== MENU CRUD ====================
+            case 'wp_create_menu':
+                if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
+                $menu_name = sanitize_text_field( $args['name'] ?? '' );
+                if ( empty( $menu_name ) ) throw new \Exception( 'name is required.' );
+                $menu_result = wp_create_nav_menu( $menu_name );
+                if ( is_wp_error( $menu_result ) ) throw new \Exception( esc_html( $menu_result->get_error_message() ) );
+                return [ 'menu_id' => (int) $menu_result, 'name' => $menu_name, 'message' => 'Menu created.' ];
+
+            case 'wp_delete_menu':
+                if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
+                $del_menu_id = intval( $args['menu_id'] );
+                if ( ! wp_get_nav_menu_object( $del_menu_id ) ) throw new \Exception( 'Menu not found.' );
+                $del_result = wp_delete_nav_menu( $del_menu_id );
+                if ( is_wp_error( $del_result ) ) throw new \Exception( esc_html( $del_result->get_error_message() ) );
+                if ( ! $del_result ) throw new \Exception( 'Failed to delete menu.' );
+                return [ 'message' => 'Menu deleted.' ];
+
+            // ==================== COMMENT UPDATE ====================
+            case 'wp_update_comment':
+                if ( ! current_user_can( 'moderate_comments' ) ) throw new \Exception( 'Permission denied.' );
+                $uc_id = intval( $args['comment_id'] );
+                if ( ! get_comment( $uc_id ) ) throw new \Exception( 'Comment not found.' );
+                $uc_data = [ 'comment_ID' => $uc_id ];
+                if ( isset( $args['content'] ) )      $uc_data['comment_content']      = wp_kses_post( $args['content'] );
+                if ( isset( $args['author'] ) )        $uc_data['comment_author']       = sanitize_text_field( $args['author'] );
+                if ( isset( $args['author_email'] ) )  $uc_data['comment_author_email'] = sanitize_email( $args['author_email'] );
+                $uc_result = wp_update_comment( $uc_data );
+                if ( ! $uc_result ) throw new \Exception( 'Failed to update comment.' );
+                return [ 'comment_id' => $uc_id, 'message' => 'Comment updated.' ];
+
+            // ==================== PAGE DUPLICATE ====================
+            case 'wp_duplicate_page':
+                $dp_id   = intval( $args['id'] );
+                $dp_page = get_post( $dp_id );
+                if ( ! $dp_page || $dp_page->post_type !== 'page' ) throw new \Exception( 'Page not found.' );
+                if ( ! current_user_can( 'edit_post', $dp_id ) ) throw new \Exception( 'Permission denied.' );
+                $dp_new = wp_insert_post( [
+                    'post_title'   => $dp_page->post_title . ' (Copy)',
+                    'post_content' => $dp_page->post_content,
+                    'post_excerpt' => $dp_page->post_excerpt,
+                    'post_type'    => 'page',
+                    'post_status'  => 'draft',
+                    'post_author'  => get_current_user_id(),
+                    'post_parent'  => $dp_page->post_parent,
+                ], true );
+                if ( is_wp_error( $dp_new ) ) throw new \Exception( esc_html( $dp_new->get_error_message() ) );
+                $dp_template = get_page_template_slug( $dp_id );
+                if ( $dp_template ) update_post_meta( $dp_new, '_wp_page_template', $dp_template );
+                $dp_meta = get_post_meta( $dp_id );
+                foreach ( $dp_meta as $dp_mk => $dp_mv ) {
+                    if ( strpos( $dp_mk, '_' ) === 0 && $dp_mk !== '_wp_page_template' ) continue;
+                    foreach ( $dp_mv as $dp_mv_single ) { add_post_meta( $dp_new, $dp_mk, maybe_unserialize( $dp_mv_single ) ); }
+                }
+                return [ 'id' => $dp_new, 'message' => 'Page duplicated as draft.' ];
+
+            // ==================== POST FORMAT ====================
+            case 'wp_get_post_format':
+                $pf_id = intval( $args['post_id'] );
+                if ( ! get_post( $pf_id ) ) throw new \Exception( 'Post not found.' );
+                if ( ! current_user_can( 'read_post', $pf_id ) ) throw new \Exception( 'Permission denied.' );
+                return [ 'post_id' => $pf_id, 'format' => get_post_format( $pf_id ) ?: 'standard' ];
+
+            case 'wp_set_post_format':
+                $pf_id     = intval( $args['post_id'] );
+                $pf_format = sanitize_text_field( $args['format'] ?? 'standard' );
+                if ( ! get_post( $pf_id ) ) throw new \Exception( 'Post not found.' );
+                if ( ! current_user_can( 'edit_post', $pf_id ) ) throw new \Exception( 'Permission denied.' );
+                $pf_result = set_post_format( $pf_id, $pf_format === 'standard' ? false : $pf_format );
+                if ( is_wp_error( $pf_result ) ) throw new \Exception( esc_html( $pf_result->get_error_message() ) );
+                return [ 'post_id' => $pf_id, 'format' => $pf_format, 'message' => 'Post format set.' ];
+
+            // ==================== PAGE TEMPLATE ====================
+            case 'wp_get_page_template':
+                $pt_id   = intval( $args['page_id'] );
+                $pt_page = get_post( $pt_id );
+                if ( ! $pt_page || $pt_page->post_type !== 'page' ) throw new \Exception( 'Page not found.' );
+                if ( ! current_user_can( 'read_post', $pt_id ) ) throw new \Exception( 'Permission denied.' );
+                return [
+                    'page_id'             => $pt_id,
+                    'template'            => get_page_template_slug( $pt_id ) ?: 'default',
+                    'available_templates' => array_keys( wp_get_theme()->get_page_templates() ),
+                ];
+
+            case 'wp_set_page_template':
+                $pt_id  = intval( $args['page_id'] );
+                $pt_tpl = sanitize_text_field( $args['template'] ?? 'default' );
+                $pt_page = get_post( $pt_id );
+                if ( ! $pt_page || $pt_page->post_type !== 'page' ) throw new \Exception( 'Page not found.' );
+                if ( ! current_user_can( 'edit_post', $pt_id ) ) throw new \Exception( 'Permission denied.' );
+                if ( $pt_tpl !== 'default' ) {
+                    $pt_available = array_keys( wp_get_theme()->get_page_templates() );
+                    if ( ! in_array( $pt_tpl, $pt_available, true ) ) throw new \Exception( 'Template not found. Available: ' . implode( ', ', $pt_available ) );
+                }
+                update_post_meta( $pt_id, '_wp_page_template', $pt_tpl === 'default' ? '' : $pt_tpl );
+                return [ 'page_id' => $pt_id, 'template' => $pt_tpl, 'message' => 'Page template set.' ];
+
+            // ==================== TRANSIENTS ====================
+            case 'wp_get_transient':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $tr_key_raw = sanitize_text_field( $args['key'] );
+                $tr_val     = get_transient( 'bcs_mcp_custom_' . $tr_key_raw );
+                return [ 'key' => $tr_key_raw, 'value' => $tr_val, 'exists' => $tr_val !== false ];
+
+            case 'wp_set_transient':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $tr_key_raw = sanitize_text_field( $args['key'] );
+                $tr_exp     = max( 0, intval( $args['expiration'] ?? 3600 ) );
+                set_transient( 'bcs_mcp_custom_' . $tr_key_raw, $args['value'], $tr_exp );
+                return [ 'key' => $tr_key_raw, 'expiration' => $tr_exp, 'message' => 'Transient set.' ];
+
+            case 'wp_delete_transient':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $tr_key_raw = sanitize_text_field( $args['key'] );
+                delete_transient( 'bcs_mcp_custom_' . $tr_key_raw );
+                return [ 'key' => $tr_key_raw, 'message' => 'Transient deleted.' ];
+
+            case 'wp_flush_cache':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                wp_cache_flush();
+                return [ 'message' => 'Object cache flushed.' ];
+
+            // ==================== USER SESSIONS ====================
+            case 'wp_get_user_sessions':
+                if ( ! current_user_can( 'edit_users' ) ) throw new \Exception( 'Permission denied.' );
+                $us_uid  = intval( $args['user_id'] );
+                if ( ! get_user_by( 'ID', $us_uid ) ) throw new \Exception( 'User not found.' );
+                $us_mgr      = \WP_Session_Tokens::get_instance( $us_uid );
+                $us_sessions = $us_mgr->get_all();
+                $us_result   = [];
+                foreach ( $us_sessions as $us_token => $us_session ) {
+                    $us_result[] = [
+                        'token_prefix' => substr( hash( 'sha256', $us_token ), 0, 8 ) . '…',
+                        'expiration'   => isset( $us_session['expiration'] ) ? gmdate( 'Y-m-d H:i:s', $us_session['expiration'] ) : 'N/A',
+                        'ip'           => $us_session['ip'] ?? 'N/A',
+                        'user_agent'   => isset( $us_session['ua'] ) ? substr( $us_session['ua'], 0, 120 ) : 'N/A',
+                        'login'        => isset( $us_session['login'] ) ? gmdate( 'Y-m-d H:i:s', $us_session['login'] ) : 'N/A',
+                    ];
+                }
+                return [ 'user_id' => $us_uid, 'session_count' => count( $us_result ), 'sessions' => $us_result ];
+
+            case 'wp_destroy_user_sessions':
+                if ( ! current_user_can( 'edit_users' ) ) throw new \Exception( 'Permission denied.' );
+                $us_uid = intval( $args['user_id'] );
+                if ( ! get_user_by( 'ID', $us_uid ) ) throw new \Exception( 'User not found.' );
+                \WP_Session_Tokens::get_instance( $us_uid )->destroy_all();
+                return [ 'user_id' => $us_uid, 'message' => 'All sessions destroyed.' ];
+
+            // ==================== BLOCK EDITOR ====================
+            case 'wp_parse_blocks':
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                if ( ! empty( $args['post_id'] ) ) {
+                    $pb_post = get_post( intval( $args['post_id'] ) );
+                    if ( ! $pb_post ) throw new \Exception( 'Post not found.' );
+                    $pb_content = $pb_post->post_content;
+                } elseif ( ! empty( $args['content'] ) ) {
+                    $pb_content = (string) $args['content'];
+                } else {
+                    throw new \Exception( 'Provide post_id or content.' );
+                }
+                $pb_raw = parse_blocks( $pb_content );
+                $pb_simplify = function( $blocks ) use ( &$pb_simplify ) {
+                    $out = [];
+                    foreach ( $blocks as $b ) {
+                        if ( empty( $b['blockName'] ) ) continue;
+                        $out[] = [ 'blockName' => $b['blockName'], 'attrs' => $b['attrs'], 'innerBlocks' => $pb_simplify( $b['innerBlocks'] ) ];
+                    }
+                    return $out;
+                };
+                return [ 'block_count' => count( $pb_raw ), 'blocks' => $pb_simplify( $pb_raw ) ];
+
+            case 'wp_get_block_patterns':
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $bp_registry = \WP_Block_Patterns_Registry::get_instance();
+                $bp_patterns = $bp_registry->get_all_registered();
+                return array_map( function( $p ) {
+                    return [ 'name' => $p['name'], 'title' => $p['title'], 'description' => $p['description'] ?? '', 'categories' => $p['categories'] ?? [], 'keywords' => $p['keywords'] ?? [] ];
+                }, $bp_patterns );
+
+            // ==================== WOOCOMMERCE ====================
+            case 'wc_get_products':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'edit_products' ) ) throw new \Exception( 'Permission denied.' );
+                $wc_q = [ 'limit' => min( intval( $args['per_page'] ?? 10 ), 100 ), 'status' => sanitize_text_field( $args['status'] ?? 'publish' ) ];
+                if ( ! empty( $args['search'] ) )   $wc_q['s']        = sanitize_text_field( $args['search'] );
+                if ( ! empty( $args['category'] ) ) $wc_q['category'] = [ sanitize_text_field( $args['category'] ) ];
+                $wc_products = wc_get_products( $wc_q );
+                return array_map( function( $p ) {
+                    return [ 'id' => $p->get_id(), 'name' => $p->get_name(), 'status' => $p->get_status(), 'type' => $p->get_type(), 'sku' => $p->get_sku(), 'regular_price' => $p->get_regular_price(), 'sale_price' => $p->get_sale_price(), 'stock_status' => $p->get_stock_status(), 'stock_quantity' => $p->get_stock_quantity(), 'url' => get_permalink( $p->get_id() ) ];
+                }, $wc_products );
+
+            case 'wc_create_product':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'edit_products' ) ) throw new \Exception( 'Permission denied.' );
+                $wc_p_type = sanitize_key( $args['type'] ?? 'simple' );
+                $wc_p = $wc_p_type === 'variable' ? new \WC_Product_Variable() : new \WC_Product_Simple();
+                $wc_p->set_name( sanitize_text_field( $args['name'] ) );
+                $wc_p->set_status( sanitize_text_field( $args['status'] ?? 'draft' ) );
+                if ( isset( $args['regular_price'] ) )    $wc_p->set_regular_price( wc_format_decimal( $args['regular_price'] ) );
+                if ( isset( $args['sale_price'] ) )       $wc_p->set_sale_price( wc_format_decimal( $args['sale_price'] ) );
+                if ( isset( $args['description'] ) )      $wc_p->set_description( wp_kses_post( $args['description'] ) );
+                if ( isset( $args['short_description'] ) ) $wc_p->set_short_description( wp_kses_post( $args['short_description'] ) );
+                if ( isset( $args['sku'] ) )              $wc_p->set_sku( sanitize_text_field( $args['sku'] ) );
+                if ( isset( $args['manage_stock'] ) )     $wc_p->set_manage_stock( (bool) $args['manage_stock'] );
+                if ( isset( $args['stock_quantity'] ) )   $wc_p->set_stock_quantity( intval( $args['stock_quantity'] ) );
+                $wc_pid = $wc_p->save();
+                wp_set_object_terms( $wc_pid, $wc_p_type, 'product_type' );
+                wc_delete_product_transients( $wc_pid );
+                return [ 'id' => $wc_pid, 'type' => $wc_p_type, 'message' => 'Product created.' ];
+
+            case 'wc_update_product':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'edit_products' ) ) throw new \Exception( 'Permission denied.' );
+                $wc_p = wc_get_product( intval( $args['id'] ) );
+                if ( ! $wc_p ) throw new \Exception( 'Product not found.' );
+                if ( isset( $args['name'] ) )             $wc_p->set_name( sanitize_text_field( $args['name'] ) );
+                if ( isset( $args['status'] ) )           $wc_p->set_status( sanitize_text_field( $args['status'] ) );
+                if ( isset( $args['regular_price'] ) )    $wc_p->set_regular_price( wc_format_decimal( $args['regular_price'] ) );
+                if ( isset( $args['sale_price'] ) )       $wc_p->set_sale_price( wc_format_decimal( $args['sale_price'] ) );
+                if ( isset( $args['description'] ) )      $wc_p->set_description( wp_kses_post( $args['description'] ) );
+                if ( isset( $args['short_description'] ) ) $wc_p->set_short_description( wp_kses_post( $args['short_description'] ) );
+                if ( isset( $args['sku'] ) )              $wc_p->set_sku( sanitize_text_field( $args['sku'] ) );
+                if ( isset( $args['manage_stock'] ) )     $wc_p->set_manage_stock( (bool) $args['manage_stock'] );
+                if ( isset( $args['stock_quantity'] ) )   $wc_p->set_stock_quantity( intval( $args['stock_quantity'] ) );
+                $wc_p->save();
+                if ( ! empty( $args['type'] ) ) {
+                    wp_set_object_terms( $wc_p->get_id(), sanitize_key( $args['type'] ), 'product_type' );
+                    wc_delete_product_transients( $wc_p->get_id() );
+                    clean_post_cache( $wc_p->get_id() );
+                }
+                return [ 'id' => $wc_p->get_id(), 'message' => 'Product updated.' ];
+
+            case 'wc_delete_product':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'delete_products' ) ) throw new \Exception( 'Permission denied.' );
+                $wc_p = wc_get_product( intval( $args['id'] ) );
+                if ( ! $wc_p ) throw new \Exception( 'Product not found.' );
+                $result = wp_delete_post( $wc_p->get_id(), ! empty( $args['force'] ) );
+                if ( ! $result ) throw new \Exception( 'Failed to delete product.' );
+                return [ 'message' => empty( $args['force'] ) ? 'Product moved to trash.' : 'Product permanently deleted.' ];
+
+            case 'wc_get_orders':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'edit_shop_orders' ) ) throw new \Exception( 'Permission denied.' );
+                $wc_oq = [ 'limit' => min( intval( $args['per_page'] ?? 10 ), 100 ) ];
+                if ( ! empty( $args['status'] ) )      $wc_oq['status']      = sanitize_text_field( $args['status'] );
+                if ( ! empty( $args['customer_id'] ) ) $wc_oq['customer_id'] = intval( $args['customer_id'] );
+                $wc_orders = wc_get_orders( $wc_oq );
+                return array_map( function( $o ) {
+                    return [ 'id' => $o->get_id(), 'status' => $o->get_status(), 'total' => $o->get_total(), 'currency' => $o->get_currency(), 'customer' => trim( $o->get_billing_first_name() . ' ' . $o->get_billing_last_name() ), 'email' => $o->get_billing_email(), 'date' => $o->get_date_created() ? $o->get_date_created()->date( 'Y-m-d H:i:s' ) : '', 'items_count' => $o->get_item_count() ];
+                }, $wc_orders );
+
+            case 'wc_update_order_status':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'edit_shop_orders' ) ) throw new \Exception( 'Permission denied.' );
+                $wc_order = wc_get_order( intval( $args['order_id'] ) );
+                if ( ! $wc_order ) throw new \Exception( 'Order not found.' );
+                $wc_order->update_status( sanitize_text_field( $args['status'] ), sanitize_text_field( $args['note'] ?? '' ) );
+                return [ 'order_id' => $wc_order->get_id(), 'status' => $wc_order->get_status(), 'message' => 'Order status updated.' ];
+
+            case 'wc_refund_order':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'edit_shop_orders' ) ) throw new \Exception( 'Permission denied.' );
+                $wc_order = wc_get_order( intval( $args['order_id'] ) );
+                if ( ! $wc_order ) throw new \Exception( 'Order not found.' );
+                $wc_amount = ( isset( $args['amount'] ) && $args['amount'] !== '' ) ? wc_format_decimal( $args['amount'] ) : $wc_order->get_total();
+                $wc_refund = wc_create_refund( [ 'order_id' => $wc_order->get_id(), 'amount' => $wc_amount, 'reason' => sanitize_text_field( $args['reason'] ?? '' ) ] );
+                if ( is_wp_error( $wc_refund ) ) throw new \Exception( esc_html( $wc_refund->get_error_message() ) );
+                return [ 'order_id' => $wc_order->get_id(), 'refund_id' => $wc_refund->get_id(), 'amount' => $wc_amount, 'message' => 'Refund created.' ];
+
+            case 'wc_get_customers':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'list_users' ) ) throw new \Exception( 'Permission denied.' );
+                $wc_uargs = [ 'role' => 'customer', 'number' => min( intval( $args['per_page'] ?? 10 ), 100 ) ];
+                if ( ! empty( $args['search'] ) ) $wc_uargs['search'] = '*' . sanitize_text_field( $args['search'] ) . '*';
+                return array_map( function( $u ) {
+                    return [ 'id' => $u->ID, 'name' => $u->display_name, 'email' => $u->user_email, 'registered' => $u->user_registered, 'orders_count' => wc_get_customer_order_count( $u->ID ), 'total_spent' => wc_get_customer_total_spent( $u->ID ) ];
+                }, get_users( $wc_uargs ) );
+
+            case 'wc_get_coupons':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'manage_woocommerce' ) ) throw new \Exception( 'Permission denied.' );
+                $wc_coupons = get_posts( [ 'post_type' => 'shop_coupon', 'numberposts' => min( intval( $args['per_page'] ?? 20 ), 100 ), 'post_status' => 'publish' ] );
+                return array_map( function( $c ) {
+                    $wc_c = new \WC_Coupon( $c->ID );
+                    return [ 'id' => $c->ID, 'code' => $c->post_title, 'discount_type' => $wc_c->get_discount_type(), 'amount' => $wc_c->get_amount(), 'expiry_date' => $wc_c->get_date_expires() ? $wc_c->get_date_expires()->date( 'Y-m-d' ) : '', 'usage_count' => $wc_c->get_usage_count(), 'usage_limit' => $wc_c->get_usage_limit() ];
+                }, $wc_coupons );
+
+            case 'wc_create_coupon':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'manage_woocommerce' ) ) throw new \Exception( 'Permission denied.' );
+                $wc_code = sanitize_text_field( strtolower( $args['code'] ) );
+                if ( wc_get_coupon_id_by_code( $wc_code ) ) throw new \Exception( 'Coupon code already exists.' );
+                $wc_coupon = new \WC_Coupon();
+                $wc_coupon->set_code( $wc_code );
+                $wc_coupon->set_discount_type( sanitize_text_field( $args['discount_type'] ) );
+                $wc_coupon->set_amount( wc_format_decimal( $args['amount'] ) );
+                if ( ! empty( $args['expiry_date'] ) )    $wc_coupon->set_date_expires( sanitize_text_field( $args['expiry_date'] ) );
+                if ( isset( $args['usage_limit'] ) )      $wc_coupon->set_usage_limit( intval( $args['usage_limit'] ) );
+                if ( isset( $args['individual_use'] ) )   $wc_coupon->set_individual_use( (bool) $args['individual_use'] );
+                if ( isset( $args['free_shipping'] ) )    $wc_coupon->set_free_shipping( (bool) $args['free_shipping'] );
+                $wc_cid = $wc_coupon->save();
+                return [ 'id' => $wc_cid, 'code' => $wc_code, 'message' => 'Coupon created.' ];
+
+            case 'wc_get_inventory':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'edit_products' ) ) throw new \Exception( 'Permission denied.' );
+                $wc_inv_products = wc_get_products( [ 'limit' => min( intval( $args['per_page'] ?? 50 ), 200 ), 'status' => 'publish' ] );
+                $wc_threshold    = absint( get_option( 'woocommerce_notify_low_stock_amount', 2 ) );
+                $wc_low_only     = ! empty( $args['low_stock_only'] );
+                $wc_inv_result   = [];
+                foreach ( $wc_inv_products as $wc_ip ) {
+                    if ( ! $wc_ip->managing_stock() ) continue;
+                    $wc_qty = (int) $wc_ip->get_stock_quantity();
+                    if ( $wc_low_only && $wc_qty > $wc_threshold ) continue;
+                    $wc_inv_result[] = [ 'id' => $wc_ip->get_id(), 'name' => $wc_ip->get_name(), 'sku' => $wc_ip->get_sku(), 'stock_quantity' => $wc_qty, 'stock_status' => $wc_ip->get_stock_status(), 'low_stock' => $wc_qty <= $wc_threshold ];
+                }
+                return $wc_inv_result;
+
+            case 'wc_update_stock':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'edit_products' ) ) throw new \Exception( 'Permission denied.' );
+                $wc_p = wc_get_product( intval( $args['product_id'] ) );
+                if ( ! $wc_p ) throw new \Exception( 'Product not found.' );
+                $wc_qty  = intval( $args['stock_quantity'] );
+                $wc_op   = sanitize_text_field( $args['operation'] ?? 'set' );
+                $wc_prev = (int) $wc_p->get_stock_quantity();
+                $wc_new  = $wc_op === 'increase' ? $wc_prev + $wc_qty : ( $wc_op === 'decrease' ? max( 0, $wc_prev - $wc_qty ) : $wc_qty );
+                $wc_p->set_manage_stock( true );
+                $wc_p->set_stock_quantity( $wc_new );
+                $wc_p->set_stock_status( $wc_new > 0 ? 'instock' : 'outofstock' );
+                $wc_p->save();
+                return [ 'product_id' => $wc_p->get_id(), 'previous_quantity' => $wc_prev, 'new_quantity' => $wc_new, 'message' => 'Stock updated.' ];
+
+            // ==================== ADVANCED CUSTOM FIELDS ====================
+            case 'wp_get_acf_fields':
+                if ( ! function_exists( 'get_fields' ) ) throw new \Exception( 'Advanced Custom Fields is not active.' );
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $acf_pid = intval( $args['post_id'] );
+                if ( ! get_post( $acf_pid ) ) throw new \Exception( 'Post not found.' );
+                $acf_fields = get_fields( $acf_pid );
+                return [ 'post_id' => $acf_pid, 'fields' => $acf_fields ?: [] ];
+
+            case 'wp_update_acf_field':
+                if ( ! function_exists( 'update_field' ) ) throw new \Exception( 'Advanced Custom Fields is not active.' );
+                $acf_pid  = intval( $args['post_id'] );
+                $acf_name = sanitize_text_field( $args['field_name'] );
+                if ( ! get_post( $acf_pid ) ) throw new \Exception( 'Post not found.' );
+                if ( ! current_user_can( 'edit_post', $acf_pid ) ) throw new \Exception( 'Permission denied.' );
+                $acf_field_obj  = function_exists( 'get_field_object' ) ? get_field_object( $acf_name, $acf_pid ) : false;
+                $acf_field_type = is_array( $acf_field_obj ) ? ( $acf_field_obj['type'] ?? '' ) : '';
+                $acf_value      = $this->sanitize_acf_value( $args['value'], $acf_field_type );
+                $acf_result     = update_field( $acf_name, $acf_value, $acf_pid );
+                if ( $acf_result === false ) throw new \Exception( 'ACF field not found or value unchanged.' );
+                return [ 'post_id' => $acf_pid, 'field_name' => $acf_name, 'message' => 'ACF field updated.' ];
+
+            case 'wp_get_acf_field_groups':
+                if ( ! function_exists( 'acf_get_field_groups' ) ) throw new \Exception( 'Advanced Custom Fields is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $acf_groups = acf_get_field_groups();
+                return array_map( function( $g ) {
+                    return [
+                        'key'    => $g['key'],
+                        'title'  => $g['title'],
+                        'active' => (bool) ( $g['active'] ?? true ),
+                        'fields' => array_map( function( $f ) {
+                            return [ 'key' => $f['key'], 'label' => $f['label'], 'name' => $f['name'], 'type' => $f['type'] ];
+                        }, acf_get_fields( $g['key'] ) ?: [] ),
+                    ];
+                }, $acf_groups );
+
+            // ==================== GRAVITY FORMS ====================
+            case 'gf_get_forms':
+                if ( ! class_exists( 'GFAPI' ) ) throw new \Exception( 'Gravity Forms is not active.' );
+                if ( ! current_user_can( 'manage_options' ) && ! current_user_can( 'gform_full_access' ) ) throw new \Exception( 'Permission denied.' );
+                $gf_forms = \GFAPI::get_forms( ! empty( $args['active_only'] ) );
+                if ( is_wp_error( $gf_forms ) ) throw new \Exception( esc_html( $gf_forms->get_error_message() ) );
+                return array_map( function( $f ) {
+                    return [ 'id' => $f['id'], 'title' => $f['title'], 'entry_count' => \GFAPI::count_entries( $f['id'] ), 'date_created' => $f['date_created'], 'is_active' => (bool) $f['is_active'] ];
+                }, $gf_forms );
+
+            case 'gf_get_entries':
+                if ( ! class_exists( 'GFAPI' ) ) throw new \Exception( 'Gravity Forms is not active.' );
+                if ( ! current_user_can( 'manage_options' ) && ! current_user_can( 'gform_full_access' ) ) throw new \Exception( 'Permission denied.' );
+                $gf_entries = \GFAPI::get_entries(
+                    intval( $args['form_id'] ),
+                    [ 'status' => sanitize_text_field( $args['status'] ?? 'active' ) ],
+                    null,
+                    [ 'offset' => 0, 'page_size' => min( intval( $args['per_page'] ?? 20 ), 100 ) ]
+                );
+                if ( is_wp_error( $gf_entries ) ) throw new \Exception( esc_html( $gf_entries->get_error_message() ) );
+                return array_map( function( $e ) {
+                    $clean = [];
+                    foreach ( $e as $ek => $ev ) { if ( strpos( (string) $ek, '_' ) !== 0 ) $clean[ $ek ] = $ev; }
+                    return $clean;
+                }, $gf_entries );
+
+            // ==================== CACHE PURGE ====================
+            case 'wp_purge_cache':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $pc_purged = [];
+                if ( function_exists( 'rocket_clean_domain' ) )   { rocket_clean_domain();       $pc_purged[] = 'WP Rocket'; }
+                if ( function_exists( 'w3tc_flush_all' ) )         { w3tc_flush_all();             $pc_purged[] = 'W3 Total Cache'; }
+                if ( function_exists( 'wp_cache_clear_cache' ) )   { wp_cache_clear_cache();       $pc_purged[] = 'WP Super Cache'; }
+                if ( class_exists( 'LiteSpeed\Purge' ) )           { do_action( 'litespeed_purge_all' ); $pc_purged[] = 'LiteSpeed Cache'; } // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
+                if ( class_exists( 'autoptimizeCache' ) )          { \autoptimizeCache::clearall(); $pc_purged[] = 'Autoptimize'; }
+                wp_cache_flush();
+                $pc_purged[] = 'WP Object Cache';
+                return [ 'message' => 'Cache purged.', 'purged' => $pc_purged ];
+
+            // ==================== WOOCOMMERCE EXTENDED: VARIATIONS ====================
+            case 'wc_get_product_variations':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'edit_products' ) ) throw new \Exception( 'Permission denied.' );
+                $wcv_pid  = intval( $args['product_id'] );
+                $wcv_per  = intval( $args['per_page'] ?? 20 );
+                $wcv_prod = wc_get_product( $wcv_pid );
+                if ( ! $wcv_prod ) throw new \Exception( "Product {$wcv_pid} not found." );
+                if ( ! $wcv_prod->is_type( 'variable' ) ) throw new \Exception( "Product {$wcv_pid} is not a variable product." );
+                $wcv_ids  = $wcv_prod->get_children();
+                $wcv_list = [];
+                foreach ( array_slice( $wcv_ids, 0, $wcv_per ) as $wcv_vid ) {
+                    $wcv_v = wc_get_product( $wcv_vid );
+                    if ( ! $wcv_v ) continue;
+                    $wcv_attrs = [];
+                    foreach ( $wcv_v->get_variation_attributes() as $k => $val ) {
+                        $wcv_attrs[ str_replace( 'attribute_', '', $k ) ] = $val;
+                    }
+                    $wcv_list[] = [
+                        'id'            => $wcv_v->get_id(),
+                        'sku'           => $wcv_v->get_sku(),
+                        'status'        => $wcv_v->get_status(),
+                        'regular_price' => $wcv_v->get_regular_price(),
+                        'sale_price'    => $wcv_v->get_sale_price(),
+                        'stock_qty'     => $wcv_v->get_stock_quantity(),
+                        'manage_stock'  => $wcv_v->get_manage_stock(),
+                        'attributes'    => $wcv_attrs,
+                    ];
+                }
+                return [ 'product_id' => $wcv_pid, 'total' => count( $wcv_ids ), 'variations' => $wcv_list ];
+
+            case 'wc_get_variation':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'edit_products' ) ) throw new \Exception( 'Permission denied.' );
+                $wgv_vid = intval( $args['variation_id'] );
+                $wgv_v   = wc_get_product( $wgv_vid );
+                if ( ! $wgv_v || ! $wgv_v->is_type( 'variation' ) ) throw new \Exception( "Variation {$wgv_vid} not found." );
+                $wgv_attrs = [];
+                foreach ( $wgv_v->get_variation_attributes() as $k => $val ) {
+                    $wgv_attrs[ str_replace( 'attribute_', '', $k ) ] = $val;
+                }
+                return [
+                    'id'            => $wgv_v->get_id(),
+                    'parent_id'     => $wgv_v->get_parent_id(),
+                    'sku'           => $wgv_v->get_sku(),
+                    'status'        => $wgv_v->get_status(),
+                    'regular_price' => $wgv_v->get_regular_price(),
+                    'sale_price'    => $wgv_v->get_sale_price(),
+                    'stock_qty'     => $wgv_v->get_stock_quantity(),
+                    'manage_stock'  => $wgv_v->get_manage_stock(),
+                    'weight'        => $wgv_v->get_weight(),
+                    'attributes'    => $wgv_attrs,
+                ];
+
+            case 'wc_create_variation':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'edit_products' ) ) throw new \Exception( 'Permission denied.' );
+                $wcr_pid  = intval( $args['product_id'] );
+                $wcr_prod = wc_get_product( $wcr_pid );
+                if ( ! $wcr_prod || ! $wcr_prod->is_type( 'variable' ) ) throw new \Exception( "Variable product {$wcr_pid} not found." );
+                $wcr_post = wp_insert_post( [
+                    'post_title'  => 'Product #' . $wcr_pid . ' Variation',
+                    'post_status' => 'publish',
+                    'post_parent' => $wcr_pid,
+                    'post_type'   => 'product_variation',
+                ] );
+                if ( is_wp_error( $wcr_post ) ) throw new \Exception( $wcr_post->get_error_message() );
+                $wcr_v = new \WC_Product_Variation( $wcr_post );
+                if ( isset( $args['regular_price'] ) ) $wcr_v->set_regular_price( wc_format_decimal( $args['regular_price'] ) );
+                if ( isset( $args['sale_price'] ) )    $wcr_v->set_sale_price( wc_format_decimal( $args['sale_price'] ) );
+                if ( isset( $args['sku'] ) )            $wcr_v->set_sku( sanitize_text_field( $args['sku'] ) );
+                if ( isset( $args['manage_stock'] ) )   $wcr_v->set_manage_stock( (bool) $args['manage_stock'] );
+                if ( isset( $args['stock_quantity'] ) ) $wcr_v->set_stock_quantity( intval( $args['stock_quantity'] ) );
+                if ( ! empty( $args['attributes'] ) && is_array( $args['attributes'] ) ) {
+                    $wcr_vattrs = [];
+                    foreach ( $args['attributes'] as $wcr_a ) {
+                        if ( ! empty( $wcr_a['name'] ) ) {
+                            $wcr_vattrs[ 'attribute_' . sanitize_title( $wcr_a['name'] ) ] = sanitize_text_field( $wcr_a['option'] ?? '' );
+                        }
+                    }
+                    $wcr_v->set_attributes( $wcr_vattrs );
+                }
+                $wcr_v->save();
+                return [ 'variation_id' => $wcr_post, 'product_id' => $wcr_pid, 'message' => 'Variation created.' ];
+
+            case 'wc_update_variation':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'edit_products' ) ) throw new \Exception( 'Permission denied.' );
+                $wuv_vid = intval( $args['variation_id'] );
+                $wuv_v   = wc_get_product( $wuv_vid );
+                if ( ! $wuv_v || ! $wuv_v->is_type( 'variation' ) ) throw new \Exception( "Variation {$wuv_vid} not found." );
+                if ( isset( $args['regular_price'] ) )  $wuv_v->set_regular_price( wc_format_decimal( $args['regular_price'] ) );
+                if ( isset( $args['sale_price'] ) )     $wuv_v->set_sale_price( wc_format_decimal( $args['sale_price'] ) );
+                if ( isset( $args['sku'] ) )             $wuv_v->set_sku( sanitize_text_field( $args['sku'] ) );
+                if ( isset( $args['manage_stock'] ) )   $wuv_v->set_manage_stock( (bool) $args['manage_stock'] );
+                if ( isset( $args['stock_quantity'] ) ) $wuv_v->set_stock_quantity( intval( $args['stock_quantity'] ) );
+                if ( isset( $args['status'] ) )          $wuv_v->set_status( sanitize_key( $args['status'] ) );
+                if ( ! empty( $args['attributes'] ) && is_array( $args['attributes'] ) ) {
+                    $wuv_attrs = [];
+                    foreach ( $args['attributes'] as $wuv_a ) {
+                        if ( ! empty( $wuv_a['name'] ) ) {
+                            $wuv_attrs[ 'attribute_' . sanitize_title( $wuv_a['name'] ) ] = sanitize_text_field( $wuv_a['option'] ?? '' );
+                        }
+                    }
+                    $wuv_v->set_attributes( $wuv_attrs );
+                }
+                $wuv_v->save();
+                return [ 'variation_id' => $wuv_vid, 'message' => 'Variation updated.' ];
+
+            case 'wc_delete_variation':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'delete_products' ) ) throw new \Exception( 'Permission denied.' );
+                $wdv_vid = intval( $args['variation_id'] );
+                $wdv_v   = wc_get_product( $wdv_vid );
+                if ( ! $wdv_v || ! $wdv_v->is_type( 'variation' ) ) throw new \Exception( "Variation {$wdv_vid} not found." );
+                $wdv_force = ! empty( $args['force'] );
+                if ( ! wp_delete_post( $wdv_vid, $wdv_force ) ) throw new \Exception( "Failed to delete variation {$wdv_vid}." );
+                return [ 'deleted' => true, 'variation_id' => $wdv_vid, 'force' => $wdv_force ];
+
+            case 'wc_batch_update_variations':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'edit_products' ) ) throw new \Exception( 'Permission denied.' );
+                $wbv_pid  = intval( $args['product_id'] );
+                $wbv_upds = $args['updates'] ?? [];
+                if ( ! is_array( $wbv_upds ) || empty( $wbv_upds ) ) throw new \Exception( 'updates must be a non-empty array.' );
+                $wbv_results = [];
+                foreach ( $wbv_upds as $wbv_u ) {
+                    $wbv_vid = intval( $wbv_u['variation_id'] ?? 0 );
+                    if ( ! $wbv_vid ) { $wbv_results[] = [ 'error' => 'Missing variation_id' ]; continue; }
+                    $wbv_v = wc_get_product( $wbv_vid );
+                    if ( ! $wbv_v || ! $wbv_v->is_type( 'variation' ) ) { $wbv_results[] = [ 'variation_id' => $wbv_vid, 'error' => 'Not found' ]; continue; }
+                    if ( isset( $wbv_u['regular_price'] ) )  $wbv_v->set_regular_price( wc_format_decimal( $wbv_u['regular_price'] ) );
+                    if ( isset( $wbv_u['sale_price'] ) )     $wbv_v->set_sale_price( wc_format_decimal( $wbv_u['sale_price'] ) );
+                    if ( isset( $wbv_u['stock_quantity'] ) ) $wbv_v->set_stock_quantity( intval( $wbv_u['stock_quantity'] ) );
+                    if ( isset( $wbv_u['manage_stock'] ) )   $wbv_v->set_manage_stock( (bool) $wbv_u['manage_stock'] );
+                    if ( isset( $wbv_u['status'] ) )          $wbv_v->set_status( sanitize_key( $wbv_u['status'] ) );
+                    $wbv_v->save();
+                    $wbv_results[] = [ 'variation_id' => $wbv_vid, 'updated' => true ];
+                }
+                return [ 'product_id' => $wbv_pid, 'results' => $wbv_results ];
+
+            // ==================== WOOCOMMERCE EXTENDED: ATTRIBUTES ====================
+            case 'wc_get_product_attributes':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'manage_woocommerce' ) ) throw new \Exception( 'Permission denied.' );
+                $wpa_list = [];
+                foreach ( wc_get_attribute_taxonomies() as $wpa_tax ) {
+                    $wpa_list[] = [
+                        'id'           => intval( $wpa_tax->attribute_id ),
+                        'name'         => $wpa_tax->attribute_label,
+                        'slug'         => $wpa_tax->attribute_name,
+                        'type'         => $wpa_tax->attribute_type,
+                        'order_by'     => $wpa_tax->attribute_orderby,
+                        'has_archives' => (bool) $wpa_tax->attribute_public,
+                        'taxonomy'     => 'pa_' . $wpa_tax->attribute_name,
+                    ];
+                }
+                return [ 'attributes' => $wpa_list, 'total' => count( $wpa_list ) ];
+
+            case 'wc_create_product_attribute':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'manage_woocommerce' ) ) throw new \Exception( 'Permission denied.' );
+                $wca_name = sanitize_text_field( $args['name'] ?? '' );
+                if ( ! $wca_name ) throw new \Exception( 'Attribute name is required.' );
+                $wca_slug = sanitize_title( $args['slug'] ?? $wca_name );
+                $wca_id   = wc_create_attribute( [
+                    'name'         => $wca_name,
+                    'slug'         => $wca_slug,
+                    'type'         => sanitize_key( $args['type'] ?? 'select' ),
+                    'order_by'     => sanitize_key( $args['order_by'] ?? 'menu_order' ),
+                    'has_archives' => ! empty( $args['has_archives'] ),
+                ] );
+                if ( is_wp_error( $wca_id ) ) throw new \Exception( $wca_id->get_error_message() );
+                return [ 'attribute_id' => $wca_id, 'name' => $wca_name, 'slug' => $wca_slug, 'taxonomy' => 'pa_' . $wca_slug ];
+
+            case 'wc_get_attribute_terms':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'manage_woocommerce' ) ) throw new \Exception( 'Permission denied.' );
+                $wat_id  = intval( $args['attribute_id'] );
+                $wat_attr = wc_get_attribute( $wat_id );
+                if ( ! $wat_attr ) throw new \Exception( "Attribute {$wat_id} not found." );
+                $wat_terms = get_terms( [ 'taxonomy' => $wat_attr->slug, 'hide_empty' => false ] );
+                if ( is_wp_error( $wat_terms ) ) throw new \Exception( $wat_terms->get_error_message() );
+                $wat_list = [];
+                foreach ( $wat_terms as $wat_t ) {
+                    $wat_list[] = [
+                        'id'          => $wat_t->term_id,
+                        'name'        => $wat_t->name,
+                        'slug'        => $wat_t->slug,
+                        'description' => $wat_t->description,
+                        'count'       => $wat_t->count,
+                    ];
+                }
+                return [ 'attribute_id' => $wat_id, 'attribute_name' => $wat_attr->name, 'taxonomy' => $wat_attr->slug, 'terms' => $wat_list ];
+
+            case 'wc_set_product_attributes':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'edit_products' ) ) throw new \Exception( 'Permission denied.' );
+                $wsa_pid  = intval( $args['product_id'] );
+                $wsa_prod = wc_get_product( $wsa_pid );
+                if ( ! $wsa_prod ) throw new \Exception( "Product {$wsa_pid} not found." );
+                $wsa_input = $args['attributes'] ?? [];
+                if ( ! is_array( $wsa_input ) ) throw new \Exception( 'attributes must be an array.' );
+                $wsa_attrs = [];
+                foreach ( $wsa_input as $wsa_d ) {
+                    $wsa_a = new \WC_Product_Attribute();
+                    $wsa_attr_id = intval( $wsa_d['id'] ?? 0 );
+                    if ( $wsa_attr_id > 0 ) {
+                        $wsa_global = wc_get_attribute( $wsa_attr_id );
+                        if ( ! $wsa_global ) continue;
+                        $wsa_a->set_id( $wsa_attr_id );
+                        $wsa_a->set_name( $wsa_global->slug );
+                        $wsa_term_ids = [];
+                        foreach ( array_map( 'sanitize_text_field', $wsa_d['options'] ?? [] ) as $wsa_opt ) {
+                            $wsa_term = get_term_by( 'name', $wsa_opt, $wsa_global->slug ) ?: get_term_by( 'slug', $wsa_opt, $wsa_global->slug );
+                            if ( $wsa_term ) $wsa_term_ids[] = $wsa_term->term_id;
+                        }
+                        $wsa_a->set_options( $wsa_term_ids );
+                    } else {
+                        $wsa_a->set_id( 0 );
+                        $wsa_a->set_name( sanitize_text_field( $wsa_d['name'] ?? '' ) );
+                        $wsa_a->set_options( array_map( 'sanitize_text_field', $wsa_d['options'] ?? [] ) );
+                    }
+                    $wsa_a->set_visible( ! empty( $wsa_d['visible'] ) );
+                    $wsa_a->set_variation( ! empty( $wsa_d['variation'] ) );
+                    $wsa_attrs[] = $wsa_a;
+                }
+                $wsa_prod->set_attributes( $wsa_attrs );
+                $wsa_prod->save();
+                return [ 'product_id' => $wsa_pid, 'attributes_set' => count( $wsa_attrs ), 'message' => 'Attributes updated.' ];
+
+            // ==================== WOOCOMMERCE EXTENDED: SINGLE ORDER + COUPON CRUD ====================
+            case 'wc_get_order':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'view_woocommerce_reports' ) ) throw new \Exception( 'Permission denied.' );
+                $wgo_order = wc_get_order( intval( $args['order_id'] ) );
+                if ( ! $wgo_order ) throw new \Exception( 'Order not found.' );
+                $wgo_items = [];
+                foreach ( $wgo_order->get_items() as $wgo_iid => $wgo_item ) {
+                    $wgo_items[] = [
+                        'id'         => $wgo_iid,
+                        'name'       => $wgo_item->get_name(),
+                        'product_id' => $wgo_item->get_product_id(),
+                        'qty'        => $wgo_item->get_quantity(),
+                        'subtotal'   => $wgo_item->get_subtotal(),
+                        'total'      => $wgo_item->get_total(),
+                    ];
+                }
+                $wgo_shipping = [];
+                foreach ( $wgo_order->get_items( 'shipping' ) as $wgo_s ) {
+                    $wgo_shipping[] = [ 'method' => $wgo_s->get_method_title(), 'total' => $wgo_s->get_total() ];
+                }
+                return [
+                    'id'             => $wgo_order->get_id(),
+                    'status'         => $wgo_order->get_status(),
+                    'currency'       => $wgo_order->get_currency(),
+                    'total'          => $wgo_order->get_total(),
+                    'subtotal'       => $wgo_order->get_subtotal(),
+                    'total_tax'      => $wgo_order->get_total_tax(),
+                    'shipping_total' => $wgo_order->get_shipping_total(),
+                    'discount_total' => $wgo_order->get_discount_total(),
+                    'payment_method' => $wgo_order->get_payment_method_title(),
+                    'date_created'   => $wgo_order->get_date_created() ? $wgo_order->get_date_created()->date( 'c' ) : null,
+                    'date_modified'  => $wgo_order->get_date_modified() ? $wgo_order->get_date_modified()->date( 'c' ) : null,
+                    'customer_id'    => $wgo_order->get_customer_id(),
+                    'customer_note'  => $wgo_order->get_customer_note(),
+                    'billing'        => [
+                        'first_name' => $wgo_order->get_billing_first_name(),
+                        'last_name'  => $wgo_order->get_billing_last_name(),
+                        'email'      => $wgo_order->get_billing_email(),
+                        'phone'      => $wgo_order->get_billing_phone(),
+                        'address_1'  => $wgo_order->get_billing_address_1(),
+                        'city'       => $wgo_order->get_billing_city(),
+                        'country'    => $wgo_order->get_billing_country(),
+                    ],
+                    'shipping'       => [
+                        'first_name' => $wgo_order->get_shipping_first_name(),
+                        'last_name'  => $wgo_order->get_shipping_last_name(),
+                        'address_1'  => $wgo_order->get_shipping_address_1(),
+                        'city'       => $wgo_order->get_shipping_city(),
+                        'country'    => $wgo_order->get_shipping_country(),
+                    ],
+                    'line_items'     => $wgo_items,
+                    'shipping_lines' => $wgo_shipping,
+                ];
+
+            case 'wc_get_coupon':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'manage_woocommerce' ) ) throw new \Exception( 'Permission denied.' );
+                if ( ! empty( $args['id'] ) ) {
+                    $wgc_post = get_post( intval( $args['id'] ) );
+                    if ( ! $wgc_post || $wgc_post->post_type !== 'shop_coupon' ) throw new \Exception( 'Coupon not found.' );
+                    $wgc_c = new \WC_Coupon( $wgc_post->ID );
+                } elseif ( ! empty( $args['code'] ) ) {
+                    $wgc_c = new \WC_Coupon( sanitize_text_field( $args['code'] ) );
+                    if ( ! $wgc_c->get_id() ) throw new \Exception( 'Coupon not found.' );
+                } else {
+                    throw new \Exception( 'Provide id or code.' );
+                }
+                return [
+                    'id'             => $wgc_c->get_id(),
+                    'code'           => $wgc_c->get_code(),
+                    'discount_type'  => $wgc_c->get_discount_type(),
+                    'amount'         => $wgc_c->get_amount(),
+                    'expiry_date'    => $wgc_c->get_date_expires() ? $wgc_c->get_date_expires()->date( 'Y-m-d' ) : null,
+                    'usage_limit'    => $wgc_c->get_usage_limit(),
+                    'usage_count'    => $wgc_c->get_usage_count(),
+                    'individual_use' => $wgc_c->get_individual_use(),
+                    'free_shipping'  => $wgc_c->get_free_shipping(),
+                    'minimum_amount' => $wgc_c->get_minimum_amount(),
+                    'maximum_amount' => $wgc_c->get_maximum_amount(),
+                ];
+
+            case 'wc_update_coupon':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'manage_woocommerce' ) ) throw new \Exception( 'Permission denied.' );
+                $wuc_id = intval( $args['id'] );
+                $wuc_c  = new \WC_Coupon( $wuc_id );
+                if ( ! $wuc_c->get_id() ) throw new \Exception( "Coupon {$wuc_id} not found." );
+                if ( isset( $args['code'] ) )           $wuc_c->set_code( sanitize_text_field( $args['code'] ) );
+                if ( isset( $args['discount_type'] ) )  $wuc_c->set_discount_type( sanitize_key( $args['discount_type'] ) );
+                if ( isset( $args['amount'] ) )          $wuc_c->set_amount( wc_format_decimal( $args['amount'] ) );
+                if ( isset( $args['expiry_date'] ) )    $wuc_c->set_date_expires( strtotime( $args['expiry_date'] ) ?: null );
+                if ( isset( $args['usage_limit'] ) )    $wuc_c->set_usage_limit( intval( $args['usage_limit'] ) );
+                if ( isset( $args['individual_use'] ) ) $wuc_c->set_individual_use( (bool) $args['individual_use'] );
+                if ( isset( $args['free_shipping'] ) )  $wuc_c->set_free_shipping( (bool) $args['free_shipping'] );
+                $wuc_c->save();
+                return [ 'id' => $wuc_c->get_id(), 'code' => $wuc_c->get_code(), 'message' => 'Coupon updated.' ];
+
+            case 'wc_delete_coupon':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'manage_woocommerce' ) ) throw new \Exception( 'Permission denied.' );
+                $wdc_id    = intval( $args['id'] );
+                $wdc_c     = new \WC_Coupon( $wdc_id );
+                if ( ! $wdc_c->get_id() ) throw new \Exception( "Coupon {$wdc_id} not found." );
+                $wdc_force = ! empty( $args['force'] );
+                if ( ! wp_delete_post( $wdc_id, $wdc_force ) ) throw new \Exception( "Failed to delete coupon {$wdc_id}." );
+                return [ 'deleted' => true, 'id' => $wdc_id, 'force' => $wdc_force ];
+
+            // ==================== ELEMENTOR ====================
+            case 'elementor_list_templates':
+                if ( ! post_type_exists( 'elementor_library' ) ) throw new \Exception( 'Elementor is not active.' );
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $elt_args = [
+                    'post_type'      => 'elementor_library',
+                    'posts_per_page' => intval( $args['per_page'] ?? 50 ),
+                    'post_status'    => 'publish',
+                ];
+                if ( ! empty( $args['type'] ) ) {
+                    $elt_args['meta_query'] = [ [ 'key' => '_elementor_template_type', 'value' => sanitize_key( $args['type'] ) ] ]; // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query
+                }
+                $elt_posts = get_posts( $elt_args );
+                $elt_list  = [];
+                foreach ( $elt_posts as $elt_p ) {
+                    $elt_list[] = [
+                        'id'    => $elt_p->ID,
+                        'title' => $elt_p->post_title,
+                        'type'  => get_post_meta( $elt_p->ID, '_elementor_template_type', true ),
+                        'date'  => $elt_p->post_date,
+                    ];
+                }
+                return [ 'templates' => $elt_list, 'total' => count( $elt_list ) ];
+
+            case 'elementor_clone_page':
+                $ecp_id  = intval( $args['page_id'] );
+                $ecp_src = get_post( $ecp_id );
+                if ( ! $ecp_src ) throw new \Exception( "Page {$ecp_id} not found." );
+                if ( $this->is_blocked_post_type( $ecp_src->post_type ) ) throw new \Exception( "Cloning posts of type '{$ecp_src->post_type}' is not allowed." );
+                if ( ! current_user_can( 'edit_post', $ecp_id ) ) throw new \Exception( 'Permission denied.' );
+                $ecp_new = wp_insert_post( [
+                    'post_title'   => $ecp_src->post_title . ' (Clone)',
+                    'post_content' => $ecp_src->post_content,
+                    'post_status'  => 'draft',
+                    'post_type'    => $ecp_src->post_type,
+                    'post_author'  => get_current_user_id(),
+                ] );
+                if ( is_wp_error( $ecp_new ) ) throw new \Exception( $ecp_new->get_error_message() );
+                foreach ( [ '_elementor_data', '_elementor_edit_mode', '_elementor_template_type', '_elementor_version', '_elementor_page_settings', '_wp_page_template' ] as $ecp_key ) {
+                    $ecp_val = get_post_meta( $ecp_id, $ecp_key, true );
+                    if ( $ecp_val === '' ) continue;
+                    if ( '_elementor_data' === $ecp_key ) {
+                        $ecp_decoded = json_decode( $ecp_val, true );
+                        $ecp_val     = ( json_last_error() === JSON_ERROR_NONE ) ? wp_json_encode( $this->sanitize_elementor_data( $ecp_decoded ) ) : '';
+                    } elseif ( '_elementor_page_settings' === $ecp_key ) {
+                        $ecp_val = $this->sanitize_elementor_data( $ecp_val );
+                    }
+                    if ( $ecp_val !== '' ) update_post_meta( $ecp_new, $ecp_key, $ecp_val );
+                }
+                return [ 'original_id' => $ecp_id, 'clone_id' => $ecp_new, 'title' => $ecp_src->post_title . ' (Clone)', 'status' => 'draft' ];
+
+            case 'elementor_get_page_outline':
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $ego_id   = intval( $args['page_id'] );
+                $ego_data = get_post_meta( $ego_id, '_elementor_data', true );
+                if ( ! $ego_data ) throw new \Exception( "No Elementor data found for page {$ego_id}." );
+                $ego_els = json_decode( $ego_data, true );
+                if ( json_last_error() !== JSON_ERROR_NONE ) throw new \Exception( 'Failed to parse Elementor data.' );
+                $ego_walk = null;
+                $ego_walk = function ( array $elements ) use ( &$ego_walk ) {
+                    $out = [];
+                    foreach ( $elements as $el ) {
+                        $item = [
+                            'id'     => $el['id'] ?? '',
+                            'type'   => $el['elType'] ?? 'unknown',
+                            'widget' => $el['widgetType'] ?? null,
+                        ];
+                        if ( ! empty( $el['widgetType'] ) ) {
+                            $s = $el['settings'] ?? [];
+                            $ego_text = [];
+                            foreach ( [ 'title', 'heading', 'text', 'editor', 'caption', 'description' ] as $ego_k ) {
+                                if ( ! empty( $s[ $ego_k ] ) && is_string( $s[ $ego_k ] ) ) {
+                                    $ego_text[ $ego_k ] = substr( wp_strip_all_tags( $s[ $ego_k ] ), 0, 120 );
+                                }
+                            }
+                            if ( $ego_text ) $item['content'] = $ego_text;
+                        }
+                        if ( ! empty( $el['elements'] ) ) $item['children'] = $ego_walk( $el['elements'] );
+                        $out[] = $item;
+                    }
+                    return $out;
+                };
+                return [ 'page_id' => $ego_id, 'title' => get_the_title( $ego_id ), 'outline' => $ego_walk( $ego_els ) ];
+
+            case 'elementor_bulk_replace_text':
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $ebr_search  = $args['search']  ?? '';
+                $ebr_replace = wp_kses_post( $args['replace'] ?? '' );
+                if ( $ebr_search === '' ) throw new \Exception( 'search cannot be empty.' );
+                $ebr_ids = ! empty( $args['post_ids'] ) && is_array( $args['post_ids'] )
+                    ? array_map( 'intval', $args['post_ids'] )
+                    : get_posts( [ 'post_type' => 'any', 'posts_per_page' => -1, 'meta_key' => '_elementor_data', 'fields' => 'ids' ] ); // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+                $ebr_updated = [];
+                foreach ( $ebr_ids as $ebr_pid ) {
+                    if ( ! current_user_can( 'edit_post', $ebr_pid ) ) continue;
+                    $ebr_data = get_post_meta( $ebr_pid, '_elementor_data', true );
+                    if ( ! $ebr_data || strpos( $ebr_data, $ebr_search ) === false ) continue;
+                    $ebr_replaced = str_replace( $ebr_search, $ebr_replace, $ebr_data );
+                    $ebr_decoded  = json_decode( $ebr_replaced, true );
+                    if ( json_last_error() !== JSON_ERROR_NONE ) continue; // replacement broke the JSON structure; skip rather than save unverifiable data
+                    update_post_meta( $ebr_pid, '_elementor_data', wp_json_encode( $this->sanitize_elementor_data( $ebr_decoded ) ) );
+                    $ebr_updated[] = [ 'post_id' => $ebr_pid, 'title' => get_the_title( $ebr_pid ) ];
+                }
+                return [ 'search' => $ebr_search, 'replace' => $ebr_replace, 'updated_count' => count( $ebr_updated ), 'updated_posts' => $ebr_updated ];
+
+            case 'elementor_swap_image':
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $esi_old = esc_url_raw( $args['old_url'] ?? '' );
+                $esi_new = esc_url_raw( $args['new_url'] ?? '' );
+                if ( ! $esi_old || ! $esi_new ) throw new \Exception( 'old_url and new_url are required.' );
+                $esi_ids     = get_posts( [ 'post_type' => 'any', 'posts_per_page' => -1, 'meta_key' => '_elementor_data', 'fields' => 'ids' ] ); // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+                $esi_updated = [];
+                foreach ( $esi_ids as $esi_pid ) {
+                    if ( ! current_user_can( 'edit_post', $esi_pid ) ) continue;
+                    $esi_data = get_post_meta( $esi_pid, '_elementor_data', true );
+                    if ( ! $esi_data || strpos( $esi_data, $esi_old ) === false ) continue;
+                    $esi_replaced = str_replace( $esi_old, $esi_new, $esi_data );
+                    $esi_decoded  = json_decode( $esi_replaced, true );
+                    if ( json_last_error() !== JSON_ERROR_NONE ) continue; // replacement broke the JSON structure; skip rather than save unverifiable data
+                    update_post_meta( $esi_pid, '_elementor_data', wp_json_encode( $this->sanitize_elementor_data( $esi_decoded ) ) );
+                    $esi_updated[] = [ 'post_id' => $esi_pid, 'title' => get_the_title( $esi_pid ) ];
+                }
+                return [ 'old_url' => $esi_old, 'new_url' => $esi_new, 'updated_count' => count( $esi_updated ), 'updated_posts' => $esi_updated ];
+
+            case 'elementor_import_template':
+                if ( ! post_type_exists( 'elementor_library' ) ) throw new \Exception( 'Elementor is not active.' );
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $eit_title   = sanitize_text_field( $args['title'] ?? 'Imported Template' );
+                $eit_type    = sanitize_key( $args['type'] ?? 'page' );
+                $eit_content = $args['content'] ?? '';
+                if ( ! $eit_content ) throw new \Exception( 'content is required.' );
+                $eit_decoded = json_decode( $eit_content, true );
+                if ( json_last_error() !== JSON_ERROR_NONE ) throw new \Exception( 'content must be valid JSON.' );
+                $eit_decoded = $this->sanitize_elementor_data( $eit_decoded );
+                $eit_post = wp_insert_post( [
+                    'post_title'  => $eit_title,
+                    'post_status' => 'publish',
+                    'post_type'   => 'elementor_library',
+                    'post_author' => get_current_user_id(),
+                ] );
+                if ( is_wp_error( $eit_post ) ) throw new \Exception( $eit_post->get_error_message() );
+                update_post_meta( $eit_post, '_elementor_data', wp_json_encode( $eit_decoded ) );
+                update_post_meta( $eit_post, '_elementor_edit_mode', 'builder' );
+                update_post_meta( $eit_post, '_elementor_template_type', $eit_type );
+                update_post_meta( $eit_post, '_elementor_version', defined( 'ELEMENTOR_VERSION' ) ? ELEMENTOR_VERSION : '3.0.0' );
+                return [ 'template_id' => $eit_post, 'title' => $eit_title, 'type' => $eit_type, 'message' => 'Template imported.' ];
+
+            // ==================== PLUGIN MANAGEMENT ====================
+            case 'wp_activate_plugin':
+                if ( ! current_user_can( 'activate_plugins' ) ) throw new \Exception( 'Permission denied.' );
+                $ap_plugin = sanitize_text_field( $args['plugin'] ?? '' );
+                if ( ! $ap_plugin ) throw new \Exception( 'plugin is required.' );
+                if ( ! function_exists( 'activate_plugin' ) ) require_once ABSPATH . 'wp-admin/includes/plugin.php';
+                if ( is_plugin_active( $ap_plugin ) ) return [ 'message' => 'Plugin is already active.', 'plugin' => $ap_plugin ];
+                $ap_result = activate_plugin( $ap_plugin );
+                if ( is_wp_error( $ap_result ) ) throw new \Exception( $ap_result->get_error_message() );
+                return [ 'message' => 'Plugin activated.', 'plugin' => $ap_plugin ];
+
+            case 'wp_deactivate_plugin':
+                if ( ! current_user_can( 'deactivate_plugins' ) ) throw new \Exception( 'Permission denied.' );
+                $dp_plugin = sanitize_text_field( $args['plugin'] ?? '' );
+                if ( ! $dp_plugin ) throw new \Exception( 'plugin is required.' );
+                if ( strpos( $dp_plugin, 'bcs-mcp-manager' ) !== false ) throw new \Exception( 'Cannot deactivate the AI Connector plugin via MCP.' );
+                if ( ! function_exists( 'deactivate_plugins' ) ) require_once ABSPATH . 'wp-admin/includes/plugin.php';
+                if ( ! is_plugin_active( $dp_plugin ) ) return [ 'message' => 'Plugin is already inactive.', 'plugin' => $dp_plugin ];
+                deactivate_plugins( $dp_plugin );
+                return [ 'message' => 'Plugin deactivated.', 'plugin' => $dp_plugin ];
+
+            // ==================== USER ROLES ====================
+            case 'wp_get_user_roles':
+                if ( ! current_user_can( 'list_users' ) ) throw new \Exception( 'Permission denied.' );
+                global $wp_roles;
+                $gur_roles = [];
+                foreach ( $wp_roles->roles as $gur_slug => $gur_role ) {
+                    $gur_roles[] = [
+                        'slug'         => $gur_slug,
+                        'name'         => $gur_role['name'],
+                        'capabilities' => array_keys( array_filter( $gur_role['capabilities'] ) ),
+                    ];
+                }
+                return [ 'roles' => $gur_roles, 'total' => count( $gur_roles ) ];
+
+            case 'wp_assign_user_role':
+                if ( ! current_user_can( 'promote_users' ) ) throw new \Exception( 'Permission denied.' );
+                $aur_uid  = intval( $args['user_id'] );
+                $aur_role = sanitize_key( $args['role'] ?? '' );
+                if ( ! $aur_role ) throw new \Exception( 'role is required.' );
+                $aur_user = get_userdata( $aur_uid );
+                if ( ! $aur_user ) throw new \Exception( "User {$aur_uid} not found." );
+                global $wp_roles;
+                if ( ! isset( $wp_roles->roles[ $aur_role ] ) ) throw new \Exception( "Role '{$aur_role}' does not exist." );
+                $aur_user->set_role( $aur_role );
+                return [ 'user_id' => $aur_uid, 'role' => $aur_role, 'message' => 'Role updated.' ];
+
+            case 'wp_get_users_by_role':
+                if ( ! current_user_can( 'list_users' ) ) throw new \Exception( 'Permission denied.' );
+                $gubr_role = sanitize_key( $args['role'] ?? '' );
+                if ( ! $gubr_role ) throw new \Exception( 'role is required.' );
+                $gubr_users = get_users( [
+                    'role'   => $gubr_role,
+                    'number' => intval( $args['per_page'] ?? 20 ),
+                    'fields' => [ 'ID', 'user_login', 'user_email', 'display_name', 'user_registered' ],
+                ] );
+                $gubr_list = [];
+                foreach ( $gubr_users as $gubr_u ) {
+                    $gubr_list[] = [
+                        'id'         => $gubr_u->ID,
+                        'login'      => $gubr_u->user_login,
+                        'email'      => $gubr_u->user_email,
+                        'name'       => $gubr_u->display_name,
+                        'registered' => $gubr_u->user_registered,
+                    ];
+                }
+                return [ 'role' => $gubr_role, 'users' => $gubr_list, 'total' => count( $gubr_list ) ];
+
+            case 'wp_reset_user_password':
+                if ( ! current_user_can( 'edit_users' ) ) throw new \Exception( 'Permission denied.' );
+                $rup_uid  = intval( $args['user_id'] ?? 0 );
+                $rup_user = get_userdata( $rup_uid );
+                if ( ! $rup_user ) throw new \Exception( "User {$rup_uid} not found." );
+                $rup_key  = get_password_reset_key( $rup_user );
+                if ( is_wp_error( $rup_key ) ) throw new \Exception( $rup_key->get_error_message() );
+                $rup_url  = network_site_url( 'wp-login.php?action=rp&key=' . $rup_key . '&login=' . rawurlencode( $rup_user->user_login ), 'login' );
+                $rup_sent = wp_mail(
+                    $rup_user->user_email,
+                    sprintf( '[%s] Password Reset', get_bloginfo( 'name' ) ),
+                    sprintf( "To reset your password for %s, visit:\n\n%s\n\nIf you did not request this, ignore this email.", get_bloginfo( 'name' ), $rup_url )
+                );
+                return [ 'user_id' => $rup_uid, 'email' => $rup_user->user_email, 'sent' => $rup_sent, 'message' => $rup_sent ? 'Reset email sent.' : 'Key generated but email delivery failed.' ];
+
+            // ==================== MENU LOCATIONS ====================
+            case 'wp_get_nav_menu_locations':
+                if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
+                $gnml_reg      = get_registered_nav_menus();
+                $gnml_assigned = get_nav_menu_locations();
+                $gnml_result   = [];
+                foreach ( $gnml_reg as $gnml_loc => $gnml_desc ) {
+                    $gnml_mid  = $gnml_assigned[ $gnml_loc ] ?? 0;
+                    $gnml_menu = $gnml_mid ? wp_get_nav_menu_object( $gnml_mid ) : null;
+                    $gnml_result[] = [
+                        'location'    => $gnml_loc,
+                        'description' => $gnml_desc,
+                        'menu_id'     => $gnml_mid ?: null,
+                        'menu_name'   => $gnml_menu ? $gnml_menu->name : null,
+                    ];
+                }
+                return [ 'locations' => $gnml_result, 'total' => count( $gnml_result ) ];
+
+            case 'wp_assign_menu_to_location':
+                if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
+                $aml_mid = intval( $args['menu_id'] );
+                $aml_loc = sanitize_key( $args['location'] ?? '' );
+                if ( ! $aml_loc ) throw new \Exception( 'location is required.' );
+                $aml_reg = get_registered_nav_menus();
+                if ( ! isset( $aml_reg[ $aml_loc ] ) ) throw new \Exception( "Location '{$aml_loc}' is not registered." );
+                $aml_locs              = get_nav_menu_locations();
+                $aml_locs[ $aml_loc ]  = $aml_mid;
+                set_theme_mod( 'nav_menu_locations', $aml_locs );
+                $aml_menu = $aml_mid ? wp_get_nav_menu_object( $aml_mid ) : null;
+                return [ 'location' => $aml_loc, 'menu_id' => $aml_mid, 'menu_name' => $aml_menu ? $aml_menu->name : null, 'message' => 'Menu assigned.' ];
+
+            // ==================== WIDGETS ====================
+            case 'wp_get_registered_sidebars':
+                if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
+                global $wp_registered_sidebars;
+                $grs_result = [];
+                foreach ( $wp_registered_sidebars as $grs_sidebar ) {
+                    $grs_result[] = [
+                        'id'          => $grs_sidebar['id'],
+                        'name'        => $grs_sidebar['name'],
+                        'description' => $grs_sidebar['description'],
+                    ];
+                }
+                return [ 'sidebars' => $grs_result, 'total' => count( $grs_result ) ];
+
+            case 'wp_get_sidebar_widgets':
+                if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
+                $gsw_id  = sanitize_key( $args['sidebar_id'] ?? '' );
+                if ( ! $gsw_id ) throw new \Exception( 'sidebar_id is required.' );
+                $gsw_all = get_option( 'sidebars_widgets', [] );
+                if ( ! isset( $gsw_all[ $gsw_id ] ) ) throw new \Exception( "Sidebar '{$gsw_id}' not found." );
+                $gsw_list = [];
+                foreach ( $gsw_all[ $gsw_id ] as $gsw_wid ) {
+                    $gsw_parts = explode( '-', $gsw_wid );
+                    $gsw_num   = array_pop( $gsw_parts );
+                    $gsw_base  = implode( '-', $gsw_parts );
+                    $gsw_opts  = get_option( 'widget_' . $gsw_base, [] );
+                    $gsw_cfg   = $gsw_opts[ $gsw_num ] ?? [];
+                    unset( $gsw_cfg['_multiwidget'] );
+                    $gsw_list[] = [ 'widget_id' => $gsw_wid, 'type' => $gsw_base, 'title' => $gsw_cfg['title'] ?? '' ];
+                }
+                return [ 'sidebar_id' => $gsw_id, 'widgets' => $gsw_list, 'count' => count( $gsw_list ) ];
+
+            // ==================== BULK POST + PASSWORD ====================
+            case 'wp_bulk_trash_posts':
+                if ( ! current_user_can( 'delete_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $btp_ids = array_map( 'intval', $args['post_ids'] ?? [] );
+                if ( empty( $btp_ids ) ) throw new \Exception( 'post_ids must be a non-empty array.' );
+                $btp_results = [];
+                foreach ( $btp_ids as $btp_id ) {
+                    if ( ! current_user_can( 'delete_post', $btp_id ) ) {
+                        $btp_results[] = [ 'post_id' => $btp_id, 'trashed' => false, 'error' => 'Permission denied.' ];
+                        continue;
+                    }
+                    $btp_results[] = [ 'post_id' => $btp_id, 'trashed' => (bool) wp_trash_post( $btp_id ) ];
+                }
+                return [ 'results' => $btp_results, 'trashed' => count( array_filter( $btp_results, fn( $r ) => $r['trashed'] ) ) ];
+
+            case 'wp_set_post_password':
+                $spp_id = intval( $args['post_id'] ?? 0 );
+                if ( ! get_post( $spp_id ) ) throw new \Exception( "Post {$spp_id} not found." );
+                if ( ! current_user_can( 'edit_post', $spp_id ) ) throw new \Exception( 'Permission denied.' );
+                $spp_pass = sanitize_text_field( $args['password'] ?? '' );
+                wp_update_post( [ 'ID' => $spp_id, 'post_password' => $spp_pass ] );
+                return [ 'post_id' => $spp_id, 'message' => $spp_pass !== '' ? 'Password set.' : 'Password cleared.' ];
+
+            // ==================== MEDIA EXTENDED ====================
+            case 'wp_get_image_sizes':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $gis_result = [];
+                foreach ( wp_get_registered_image_subsizes() as $gis_name => $gis_data ) {
+                    $gis_result[] = [
+                        'name'   => $gis_name,
+                        'width'  => $gis_data['width'],
+                        'height' => $gis_data['height'],
+                        'crop'   => $gis_data['crop'],
+                    ];
+                }
+                return [ 'sizes' => $gis_result, 'total' => count( $gis_result ) ];
+
+            case 'wp_regenerate_thumbnails':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                if ( ! function_exists( 'wp_generate_attachment_metadata' ) ) {
+                    require_once ABSPATH . 'wp-admin/includes/image.php';
+                    require_once ABSPATH . 'wp-admin/includes/file.php';
+                    require_once ABSPATH . 'wp-admin/includes/media.php';
+                }
+                $rgt_ids = ! empty( $args['attachment_id'] )
+                    ? [ intval( $args['attachment_id'] ) ]
+                    : get_posts( [ 'post_type' => 'attachment', 'post_mime_type' => 'image', 'posts_per_page' => min( intval( $args['per_page'] ?? 20 ), 100 ), 'fields' => 'ids', 'post_status' => 'any' ] );
+                $rgt_results = [];
+                foreach ( $rgt_ids as $rgt_id ) {
+                    $rgt_file = get_attached_file( $rgt_id );
+                    if ( ! $rgt_file || ! file_exists( $rgt_file ) ) {
+                        $rgt_results[] = [ 'id' => $rgt_id, 'error' => 'File not found.' ];
+                        continue;
+                    }
+                    $rgt_meta = wp_generate_attachment_metadata( $rgt_id, $rgt_file );
+                    wp_update_attachment_metadata( $rgt_id, $rgt_meta );
+                    $rgt_results[] = [ 'id' => $rgt_id, 'success' => true, 'sizes_generated' => count( $rgt_meta['sizes'] ?? [] ) ];
+                }
+                return [ 'processed' => count( $rgt_results ), 'results' => $rgt_results ];
+
+            case 'wp_get_attachment_metadata':
+                if ( ! current_user_can( 'upload_files' ) ) throw new \Exception( 'Permission denied.' );
+                $gam_id   = intval( $args['attachment_id'] ?? 0 );
+                $gam_post = get_post( $gam_id );
+                if ( ! $gam_post || $gam_post->post_type !== 'attachment' ) throw new \Exception( "Attachment {$gam_id} not found." );
+                $gam_meta = wp_get_attachment_metadata( $gam_id );
+                $gam_sizes = [];
+                foreach ( $gam_meta['sizes'] ?? [] as $gam_sname => $gam_s ) {
+                    $gam_sizes[ $gam_sname ] = [ 'width' => $gam_s['width'], 'height' => $gam_s['height'], 'file' => $gam_s['file'] ];
+                }
+                return [
+                    'id'         => $gam_id,
+                    'title'      => $gam_post->post_title,
+                    'alt'        => get_post_meta( $gam_id, '_wp_attachment_image_alt', true ),
+                    'caption'    => $gam_post->post_excerpt,
+                    'url'        => wp_get_attachment_url( $gam_id ),
+                    'mime_type'  => $gam_post->post_mime_type,
+                    'width'      => $gam_meta['width'] ?? null,
+                    'height'     => $gam_meta['height'] ?? null,
+                    'file'       => $gam_meta['file'] ?? null,
+                    'sizes'      => $gam_sizes,
+                    'image_meta' => $gam_meta['image_meta'] ?? null,
+                ];
+
+            // ==================== DEVELOPER UTILITIES ====================
+            case 'wp_flush_rewrite_rules':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $frr_hard = isset( $args['hard'] ) ? (bool) $args['hard'] : true;
+                flush_rewrite_rules( $frr_hard );
+                return [ 'message' => 'Rewrite rules flushed.', 'hard' => $frr_hard ];
+
+            case 'wp_get_server_info':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                return [
+                    'php_version'         => phpversion(),
+                    'memory_limit'        => ini_get( 'memory_limit' ),
+                    'max_execution_time'  => ini_get( 'max_execution_time' ),
+                    'upload_max_filesize' => ini_get( 'upload_max_filesize' ),
+                    'post_max_size'       => ini_get( 'post_max_size' ),
+                    'wp_version'          => get_bloginfo( 'version' ),
+                    'wp_debug'            => defined( 'WP_DEBUG' ) && WP_DEBUG,
+                    'wp_memory_limit'     => defined( 'WP_MEMORY_LIMIT' ) ? WP_MEMORY_LIMIT : null,
+                    'wp_max_memory_limit' => defined( 'WP_MAX_MEMORY_LIMIT' ) ? WP_MAX_MEMORY_LIMIT : null,
+                    'multisite'           => is_multisite(),
+                    'active_theme'        => get_template(),
+                    'php_extensions'      => get_loaded_extensions(),
+                ];
+
+            case 'wp_get_database_size':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                global $wpdb;
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+                $gds_rows  = $wpdb->get_results( 'SHOW TABLE STATUS', ARRAY_A );
+                $gds_total = 0;
+                $gds_list  = [];
+                foreach ( (array) $gds_rows as $gds_r ) {
+                    $gds_bytes = (int) $gds_r['Data_length'] + (int) $gds_r['Index_length'];
+                    $gds_total += $gds_bytes;
+                    $gds_list[] = [ 'table' => $gds_r['Name'], 'size_kb' => round( $gds_bytes / 1024, 2 ), 'rows' => intval( $gds_r['Rows'] ) ];
+                }
+                usort( $gds_list, fn( $a, $b ) => $b['size_kb'] <=> $a['size_kb'] );
+                return [ 'tables' => $gds_list, 'total_mb' => round( $gds_total / 1048576, 2 ) ];
+
+            case 'wp_optimize_tables':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                global $wpdb;
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+                $ot_tables = $wpdb->get_col( "SHOW TABLES LIKE '{$wpdb->prefix}%'" );
+                foreach ( $ot_tables as $ot_t ) {
+                    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,PluginCheck.Security.DirectDB.UnescapedDBParameter
+                    $wpdb->query( $wpdb->prepare( 'OPTIMIZE TABLE %i', $ot_t ) );
+                }
+                return [ 'message' => 'Tables optimized.', 'tables' => $ot_tables, 'count' => count( $ot_tables ) ];
+
+            case 'wp_run_shortcode':
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $rsc_code = $args['shortcode'] ?? '';
+                if ( ! $rsc_code ) throw new \Exception( 'shortcode is required.' );
+                return [ 'shortcode' => $rsc_code, 'output' => do_shortcode( $rsc_code ) ];
+
+            case 'wp_search_replace_content':
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $src_search  = $args['search']    ?? '';
+                $src_replace = wp_kses_post( $args['replace'] ?? '' );
+                $src_type    = sanitize_text_field( $args['post_type'] ?? '' );
+                $src_dry     = ! empty( $args['dry_run'] );
+                if ( $src_search === '' ) throw new \Exception( 'search cannot be empty.' );
+                if ( $src_type !== '' && $this->is_blocked_post_type( $src_type ) ) throw new \Exception( "Searching posts of type '{$src_type}' is not allowed." );
+                global $wpdb;
+                $src_like = '%' . $wpdb->esc_like( $src_search ) . '%';
+                if ( $src_type ) {
+                    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+                    $src_ids = $wpdb->get_col( $wpdb->prepare(
+                        "SELECT ID FROM {$wpdb->posts} WHERE post_content LIKE %s AND post_status NOT IN ('auto-draft','trash') AND post_type = %s AND post_type NOT IN ('custom_css','wp_global_styles','wp_template','wp_template_part')",
+                        $src_like,
+                        $src_type
+                    ) );
+                } else {
+                    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+                    $src_ids = $wpdb->get_col( $wpdb->prepare(
+                        "SELECT ID FROM {$wpdb->posts} WHERE post_content LIKE %s AND post_status NOT IN ('auto-draft','trash') AND post_type NOT IN ('custom_css','wp_global_styles','wp_template','wp_template_part')",
+                        $src_like
+                    ) );
+                }
+                $src_matches = [];
+                foreach ( $src_ids as $src_id ) {
+                    $src_post = get_post( intval( $src_id ) );
+                    if ( ! $src_post || strpos( $src_post->post_content, $src_search ) === false ) continue;
+                    if ( ! current_user_can( 'edit_post', $src_post->ID ) ) continue;
+                    if ( ! $src_dry ) {
+                        wp_update_post( [ 'ID' => $src_post->ID, 'post_content' => wp_kses_post( str_replace( $src_search, $src_replace, $src_post->post_content ) ) ] );
+                    }
+                    $src_matches[] = [ 'post_id' => $src_post->ID, 'title' => $src_post->post_title, 'occurrences' => substr_count( $src_post->post_content, $src_search ) ];
+                }
+                return [ 'search' => $src_search, 'replace' => $src_dry ? null : $src_replace, 'dry_run' => $src_dry, 'matches' => count( $src_matches ), 'updated' => $src_dry ? 0 : count( $src_matches ), 'posts' => $src_matches ];
+
+            case 'wp_get_debug_log':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $gdl_path = WP_CONTENT_DIR . '/debug.log';
+                if ( ! file_exists( $gdl_path ) ) throw new \Exception( 'debug.log not found. Enable WP_DEBUG_LOG in wp-config.php.' );
+                $gdl_lines = min( intval( $args['lines'] ?? 50 ), 200 );
+                $gdl_all   = file( $gdl_path, FILE_IGNORE_NEW_LINES );
+                if ( $gdl_all === false ) throw new \Exception( 'Failed to read debug.log.' );
+                return [ 'total_lines' => count( $gdl_all ), 'returned' => min( $gdl_lines, count( $gdl_all ) ), 'log' => array_slice( $gdl_all, -$gdl_lines ) ];
+
+            case 'wp_get_post_statuses':
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $gps_result = [];
+                foreach ( get_post_stati( [], 'objects' ) as $gps_slug => $gps_s ) {
+                    $gps_result[] = [
+                        'slug'          => $gps_slug,
+                        'label'         => $gps_s->label,
+                        'public'        => $gps_s->public,
+                        'protected'     => $gps_s->protected,
+                        'private'       => $gps_s->private,
+                        'show_in_admin' => $gps_s->show_in_admin_status_list,
+                    ];
+                }
+                return [ 'statuses' => $gps_result, 'total' => count( $gps_result ) ];
+
+            // ==================== WOOCOMMERCE: STORE SETUP + ANALYTICS ====================
+            case 'wc_get_product_categories':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'manage_woocommerce' ) ) throw new \Exception( 'Permission denied.' );
+                $wgpc_terms = get_terms( [ 'taxonomy' => 'product_cat', 'hide_empty' => false, 'orderby' => 'name' ] );
+                if ( is_wp_error( $wgpc_terms ) ) throw new \Exception( $wgpc_terms->get_error_message() );
+                $wgpc_list = [];
+                foreach ( $wgpc_terms as $wgpc_t ) {
+                    $wgpc_thumb_id = get_term_meta( $wgpc_t->term_id, 'thumbnail_id', true );
+                    $wgpc_list[] = [
+                        'id'            => $wgpc_t->term_id,
+                        'name'          => $wgpc_t->name,
+                        'slug'          => $wgpc_t->slug,
+                        'parent'        => $wgpc_t->parent,
+                        'count'         => $wgpc_t->count,
+                        'description'   => $wgpc_t->description,
+                        'thumbnail_url' => $wgpc_thumb_id ? wp_get_attachment_url( $wgpc_thumb_id ) : null,
+                    ];
+                }
+                return [ 'categories' => $wgpc_list, 'total' => count( $wgpc_list ) ];
+
+            case 'wc_get_store_stats':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'view_woocommerce_reports' ) ) throw new \Exception( 'Permission denied.' );
+                global $wpdb;
+                $wgss_ago = gmdate( 'Y-m-d H:i:s', strtotime( '-30 days' ) );
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+                $wgss_all = $wpdb->get_row(
+                    "SELECT COUNT(*) as orders, SUM(pm.meta_value) as revenue
+                     FROM {$wpdb->posts} p
+                     LEFT JOIN {$wpdb->postmeta} pm ON p.ID = pm.post_id AND pm.meta_key = '_order_total'
+                     WHERE p.post_type = 'shop_order'
+                       AND p.post_status IN ('wc-completed','wc-processing','wc-on-hold')",
+                    ARRAY_A
+                );
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+                $wgss_30d = $wpdb->get_row( $wpdb->prepare(
+                    "SELECT COUNT(*) as orders, SUM(pm.meta_value) as revenue
+                     FROM {$wpdb->posts} p
+                     LEFT JOIN {$wpdb->postmeta} pm ON p.ID = pm.post_id AND pm.meta_key = '_order_total'
+                     WHERE p.post_type = 'shop_order'
+                       AND p.post_status IN ('wc-completed','wc-processing','wc-on-hold')
+                       AND p.post_date >= %s",
+                    $wgss_ago
+                ), ARRAY_A );
+                $wgss_prod_counts = wp_count_posts( 'product' );
+                return [
+                    'currency'     => get_woocommerce_currency(),
+                    'all_time'     => [ 'orders' => intval( $wgss_all['orders'] ?? 0 ), 'revenue' => round( floatval( $wgss_all['revenue'] ?? 0 ), 2 ) ],
+                    'last_30_days' => [ 'orders' => intval( $wgss_30d['orders'] ?? 0 ), 'revenue' => round( floatval( $wgss_30d['revenue'] ?? 0 ), 2 ) ],
+                    'products'     => intval( $wgss_prod_counts->publish ?? 0 ),
+                    'customers'    => count( get_users( [ 'role' => 'customer', 'fields' => 'ids' ] ) ),
+                ];
+
+            case 'wc_get_order_notes':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'view_woocommerce_reports' ) ) throw new \Exception( 'Permission denied.' );
+                $won_oid   = intval( $args['order_id'] ?? 0 );
+                if ( ! $won_oid ) throw new \Exception( 'order_id is required.' );
+                $won_notes = wc_get_order_notes( [ 'order_id' => $won_oid ] );
+                $won_list  = [];
+                foreach ( $won_notes as $won_n ) {
+                    $won_list[] = [
+                        'id'            => $won_n->id,
+                        'date'          => $won_n->date_created->date( 'c' ),
+                        'content'       => $won_n->content,
+                        'customer_note' => $won_n->customer_note,
+                        'added_by'      => $won_n->added_by,
+                    ];
+                }
+                return [ 'order_id' => $won_oid, 'notes' => $won_list, 'total' => count( $won_list ) ];
+
+            case 'wc_add_order_note':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'edit_shop_orders' ) ) throw new \Exception( 'Permission denied.' );
+                $aon_oid   = intval( $args['order_id'] ?? 0 );
+                $aon_note  = sanitize_text_field( $args['note'] ?? '' );
+                if ( ! $aon_oid ) throw new \Exception( 'order_id is required.' );
+                if ( ! $aon_note ) throw new \Exception( 'note is required.' );
+                $aon_order = wc_get_order( $aon_oid );
+                if ( ! $aon_order ) throw new \Exception( "Order {$aon_oid} not found." );
+                $aon_nid   = $aon_order->add_order_note( $aon_note, ! empty( $args['customer_note'] ) ? 1 : 0, true );
+                return [ 'order_id' => $aon_oid, 'note_id' => $aon_nid, 'customer_note' => ! empty( $args['customer_note'] ), 'message' => 'Note added.' ];
+
+            case 'wc_get_shipping_zones':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'manage_woocommerce' ) ) throw new \Exception( 'Permission denied.' );
+                $wgsz_list = [];
+                foreach ( \WC_Shipping_Zones::get_zones() as $wgsz_zd ) {
+                    $wgsz_zone = $wgsz_zd['zone_object'];
+                    $wgsz_methods = [];
+                    foreach ( $wgsz_zone->get_shipping_methods() as $wgsz_m ) {
+                        $wgsz_methods[] = [ 'id' => $wgsz_m->id, 'title' => $wgsz_m->title, 'enabled' => $wgsz_m->is_enabled() ];
+                    }
+                    $wgsz_list[] = [
+                        'id'      => $wgsz_zone->get_id(),
+                        'name'    => $wgsz_zone->get_zone_name(),
+                        'order'   => $wgsz_zone->get_zone_order(),
+                        'methods' => $wgsz_methods,
+                        'regions' => array_values( array_map( fn( $r ) => [ 'type' => $r['type'], 'code' => $r['code'] ?? '', 'name' => $r['name'] ?? '' ], $wgsz_zone->get_zone_locations() ) ),
+                    ];
+                }
+                // Include "Rest of the World" zone (ID 0)
+                $wgsz_row = new \WC_Shipping_Zone( 0 );
+                $wgsz_row_methods = [];
+                foreach ( $wgsz_row->get_shipping_methods() as $wgsz_m ) {
+                    $wgsz_row_methods[] = [ 'id' => $wgsz_m->id, 'title' => $wgsz_m->title, 'enabled' => $wgsz_m->is_enabled() ];
+                }
+                $wgsz_list[] = [ 'id' => 0, 'name' => 'Rest of the World', 'methods' => $wgsz_row_methods, 'regions' => [] ];
+                return [ 'zones' => $wgsz_list, 'total' => count( $wgsz_list ) ];
+
+            case 'wc_get_payment_gateways':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'manage_woocommerce' ) ) throw new \Exception( 'Permission denied.' );
+                $wgpg_list = [];
+                foreach ( WC()->payment_gateways()->payment_gateways() as $wgpg_id => $wgpg_gw ) {
+                    $wgpg_list[] = [
+                        'id'          => $wgpg_id,
+                        'title'       => $wgpg_gw->title,
+                        'description' => $wgpg_gw->description,
+                        'enabled'     => $wgpg_gw->enabled === 'yes',
+                    ];
+                }
+                return [ 'gateways' => $wgpg_list, 'total' => count( $wgpg_list ) ];
+
+            case 'wc_get_tax_rates':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'manage_woocommerce' ) ) throw new \Exception( 'Permission denied.' );
+                global $wpdb;
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+                $wgtr_rows = $wpdb->get_results(
+                    "SELECT tax_rate_id, tax_rate_country, tax_rate_state, tax_rate, tax_rate_name, tax_rate_priority, tax_rate_compound, tax_rate_shipping, tax_rate_class
+                     FROM {$wpdb->prefix}woocommerce_tax_rates
+                     ORDER BY tax_rate_class, tax_rate_country, tax_rate_priority",
+                    ARRAY_A
+                );
+                $wgtr_list = [];
+                foreach ( $wgtr_rows as $wgtr_r ) {
+                    $wgtr_list[] = [
+                        'id'       => intval( $wgtr_r['tax_rate_id'] ),
+                        'country'  => $wgtr_r['tax_rate_country'],
+                        'state'    => $wgtr_r['tax_rate_state'],
+                        'rate'     => $wgtr_r['tax_rate'] . '%',
+                        'name'     => $wgtr_r['tax_rate_name'],
+                        'class'    => $wgtr_r['tax_rate_class'] ?: 'standard',
+                        'shipping' => (bool) $wgtr_r['tax_rate_shipping'],
+                        'compound' => (bool) $wgtr_r['tax_rate_compound'],
+                    ];
+                }
+                return [ 'rates' => $wgtr_list, 'total' => count( $wgtr_list ) ];
+
+            default:
+                $callback = apply_filters( 'bcs_mcp_tool_callback_' . sanitize_key( $name ), null );
+                if ( is_callable( $callback ) ) {
+                    return call_user_func( $callback, $args );
+                }
+                throw new \Exception( 'Unknown tool: ' . esc_html( $name ) );
+        }
+        // phpcs:enable WordPress.Security.EscapeOutput.ExceptionNotEscaped
+    }
+
+    /* ── Helper methods ────────────────────────────────────────────────── */
+
+    private function build_safe_menu_item_args( $item_id, $overrides ) {
+        $post = get_post( $item_id );
+        if ( ! $post || $post->post_type !== 'nav_menu_item' ) { return new \WP_Error( 'item_not_found', "Menu item {$item_id} not found." ); }
+        $existing = wp_setup_nav_menu_item( $post );
+        if ( ! $existing || is_wp_error( $existing ) ) { return new \WP_Error( 'item_setup_failed', "Could not read menu item {$item_id}." ); }
+        $classes = $existing->classes ?? '';
+        if ( is_array( $classes ) ) $classes = implode( ' ', $classes );
+        $base = [
+            'menu-item-db-id'     => (int) $item_id,
+            'menu-item-object-id' => (int) ( $existing->object_id ?? 0 ),
+            'menu-item-object'    => (string) ( $existing->object ?? '' ),
+            'menu-item-parent-id' => (int) ( $existing->menu_item_parent ?? 0 ),
+            'menu-item-position'  => (int) ( $existing->menu_order ?? 0 ),
+            'menu-item-type'      => (string) ( $existing->type ?? 'custom' ),
+            'menu-item-title'     => (string) ( $existing->title ?? '' ),
+            'menu-item-url'       => (string) ( $existing->url ?? '' ),
+            'menu-item-target'    => (string) ( $existing->target ?? '' ),
+            'menu-item-classes'   => (string) $classes,
+            'menu-item-status'    => 'publish',
+        ];
+        return array_merge( $base, $overrides );
+    }
+
+    private function detect_seo_plugin() {
+        if ( defined( 'WPSEO_VERSION' ) || class_exists( 'WPSEO_Options' ) ) return 'yoast';
+        if ( defined( 'RANK_MATH_VERSION' ) || class_exists( 'RankMath' ) ) return 'rankmath';
+        return 'none';
+    }
+
+    private function apply_featured_media( $post_id, $media_id ) {
+        if ( $media_id <= 0 ) { delete_post_thumbnail( $post_id ); return; }
+        $attachment = get_post( $media_id );
+        if ( ! $attachment || $attachment->post_type !== 'attachment' ) throw new \Exception( 'Media attachment not found.' );
+        $result = set_post_thumbnail( $post_id, $media_id );
+        if ( ! $result ) throw new \Exception( 'Failed to set featured image.' );
+    }
+
+    private function sideload_image_from_url( $url, $filename, $title, $caption, $alt_text ) {
+        $parts  = wp_parse_url( $url );
+        $scheme = strtolower( $parts['scheme'] ?? '' );
+        $host   = strtolower( $parts['host'] ?? '' );
+        if ( empty( $host ) ) throw new \Exception( 'URL must include host.' );
+        $is_local = in_array( $host, [ 'localhost', '127.0.0.1', '::1' ], true );
+        if ( $scheme !== 'https' && ! ( $scheme === 'http' && $is_local ) ) throw new \Exception( 'Only https:// URLs are allowed.' );
+        if ( ! $is_local ) {
+            $ips = @gethostbynamel( $host );
+            if ( empty( $ips ) ) throw new \Exception( 'Could not resolve host.' );
+            foreach ( $ips as $ip ) {
+                if ( ! filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) throw new \Exception( 'URL resolves to blocked address range.' );
+            }
+        }
+        $response = wp_safe_remote_get( $url, [ 'timeout' => 10, 'redirection' => 3, 'limit_response_size' => 20 * 1024 * 1024 ] );
+        if ( is_wp_error( $response ) ) throw new \Exception( esc_html( $response->get_error_message() ) );
+        $code = wp_remote_retrieve_response_code( $response );
+        if ( $code < 200 || $code >= 300 ) throw new \Exception( 'Download failed with HTTP ' . intval( $code ) );
+        $body = wp_remote_retrieve_body( $response );
+        if ( empty( $body ) ) throw new \Exception( 'Downloaded file is empty.' );
+        if ( empty( $filename ) ) {
+            $path     = isset( $parts['path'] ) ? basename( $parts['path'] ) : '';
+            $filename = sanitize_file_name( $path ?: 'download' );
+        }
+        if ( empty( pathinfo( $filename, PATHINFO_EXTENSION ) ) ) {
+            $ct      = strtolower( trim( explode( ';', wp_remote_retrieve_header( $response, 'content-type' ) )[0] ) );
+            $ext_map = [ 'image/jpeg' => 'jpg', 'image/png' => 'png', 'image/gif' => 'gif', 'image/webp' => 'webp', 'image/avif' => 'avif' ];
+            if ( isset( $ext_map[ $ct ] ) ) $filename .= '.' . $ext_map[ $ct ];
+            else throw new \Exception( 'Could not determine image type.' );
+        }
+        return $this->sideload_image_from_bytes( $body, $filename, $title, $caption, $alt_text );
+    }
+
+    private function sideload_image_from_bytes( $bytes, $filename, $title, $caption, $alt_text ) {
+        require_once ABSPATH . 'wp-admin/includes/file.php';
+        require_once ABSPATH . 'wp-admin/includes/image.php';
+        require_once ABSPATH . 'wp-admin/includes/media.php';
+        if ( empty( $bytes ) )    throw new \Exception( 'No file contents provided.' );
+        if ( empty( $filename ) ) throw new \Exception( 'Filename required.' );
+        if ( strlen( $bytes ) > 20 * 1024 * 1024 ) throw new \Exception( 'File exceeds 20 MB limit.' );
+        $ext = strtolower( pathinfo( $filename, PATHINFO_EXTENSION ) );
+        if ( in_array( $ext, [ 'svg', 'svgz', 'html', 'htm', 'xml', 'js', 'php', 'phtml', 'phar', 'exe' ], true ) ) throw new \Exception( 'File type not allowed.' );
+        $tmp = wp_tempnam( $filename );
+        if ( ! $tmp ) throw new \Exception( 'Could not create temp file.' );
+        if ( file_put_contents( $tmp, $bytes ) === false ) { wp_delete_file( $tmp ); throw new \Exception( 'Could not write temp file.' ); }
+        $check = wp_check_filetype_and_ext( $tmp, $filename );
+        if ( empty( $check['type'] ) ) { wp_delete_file( $tmp ); throw new \Exception( 'File type not permitted.' ); }
+        if ( strpos( $check['type'], 'image/' ) !== 0 ) { wp_delete_file( $tmp ); throw new \Exception( 'Only image uploads supported.' ); }
+        $file_array   = [ 'name' => $check['proper_filename'] ?: $filename, 'tmp_name' => $tmp ];
+        $attachment_id = media_handle_sideload( $file_array, 0, $title ?: null );
+        if ( is_wp_error( $attachment_id ) ) { wp_delete_file( $tmp ); throw new \Exception( esc_html( $attachment_id->get_error_message() ) ); }
+        if ( ! empty( $caption ) ) wp_update_post( [ 'ID' => $attachment_id, 'post_excerpt' => $caption ] );
+        if ( ! empty( $alt_text ) ) update_post_meta( $attachment_id, '_wp_attachment_image_alt', $alt_text );
+        return (int) $attachment_id;
+    }
+
+    private function find_plugin_options( $slug ) {
+        global $wpdb;
+        $slug     = sanitize_key( $slug );
+        if ( empty( $slug ) ) return [];
+        $variants = array_unique( [ $slug, str_replace( '-', '_', $slug ) ] );
+        $clauses  = []; $values = [];
+        foreach ( $variants as $variant ) {
+            $clauses[] = '(option_name = %s OR option_name LIKE %s)';
+            $values[]  = $variant;
+            $values[]  = $wpdb->esc_like( $variant ) . '_%';
+        }
+        $where = implode( ' OR ', $clauses );
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare,PluginCheck.Security.DirectDB.UnescapedDBParameter
+        $rows = $wpdb->get_results( $wpdb->prepare( "SELECT option_name, option_value FROM {$wpdb->options} WHERE {$where} ORDER BY option_name ASC", $values ) );
+        if ( empty( $rows ) ) return [];
+        $result = [];
+        foreach ( $rows as $row ) { $result[ $row->option_name ] = $this->redact_sensitive_keys( maybe_unserialize( $row->option_value ) ); }
+        return $result;
+    }
+
+    private function redact_sensitive_keys( $value ) {
+        if ( is_object( $value ) ) $value = (array) $value;
+        if ( ! is_array( $value ) ) return $value;
+        $out = [];
+        foreach ( $value as $k => $v ) {
+            $out[ $k ] = $this->is_sensitive_key( $k ) ? '[REDACTED]' : $this->redact_sensitive_keys( $v );
+        }
+        return $out;
+    }
+
+    private function is_sensitive_key( $key ) {
+        if ( ! is_string( $key ) || $key === '' ) return false;
+        $needles = [ 'password', 'passwd', 'secret', 'salt', 'token', 'nonce', 'apikey', 'api_key', 'accesskey', 'access_key', 'private_key', 'public_key', 'client_secret', 'auth_key', 'bearer', 'license_key', 'consumer_secret', 'consumer_key', 'credentials' ];
+        $key_lc  = strtolower( $key );
+        foreach ( $needles as $needle ) { if ( strpos( $key_lc, $needle ) !== false ) return true; }
+        return false;
+    }
+
+    private function is_blocked_post_type( string $type ): bool {
+        // These post types store site-wide CSS/HTML and must not be writable via MCP.
+        return in_array( $type, [ 'custom_css', 'wp_global_styles', 'wp_template', 'wp_template_part' ], true );
+    }
+
+    private function is_denylisted_option( $name ) {
+        $name_lc = strtolower( $name );
+        $exact   = [ 'siteurl', 'home', 'db_version', 'wp_user_roles', 'cron', 'rewrite_rules', 'wplang', 'template', 'stylesheet', 'active_plugins', 'bcs_mcp_settings' ];
+        if ( in_array( $name_lc, $exact, true ) ) return true;
+        if ( strpos( $name_lc, 'bcs_mcp_' ) === 0 ) return true;
+        $patterns = [ 'secret', 'salt', 'auth_key', 'license_key', 'api_key', 'auth_token', 'private_key' ];
+        foreach ( $patterns as $p ) { if ( strpos( $name_lc, $p ) !== false ) return true; }
+        return false;
+    }
+
+    private function json_response( $data, $status ) {
+        $response = new \WP_REST_Response( $data, $status );
+        $response->header( 'Cache-Control', 'no-store, no-cache, must-revalidate' );
+        $response->header( 'Content-Type', 'application/json' );
+        return $response;
+    }
+
+    /* ── Public tool runner (for admin tool tester) ────────────────────── */
+
+    public function run_tool( $name, $args ) {
+        return $this->execute_tool( $name, $args );
+    }
+
+    /* ── IP Allowlist ──────────────────────────────────────────────────── */
+
+    private function check_ip_allowlist() {
+        $settings  = get_option( 'bcs_mcp_settings', [] );
+        $allowlist = trim( $settings['ip_allowlist'] ?? '' );
+        if ( empty( $allowlist ) ) { return true; }
+        $client_ip = $this->get_client_ip();
+        $ips       = array_filter( array_map( 'trim', explode( ',', $allowlist ) ) );
+        foreach ( $ips as $entry ) {
+            if ( $entry === $client_ip ) { return true; }
+            if ( strpos( $entry, '/' ) !== false && $this->ip_in_cidr( $client_ip, $entry ) ) { return true; }
+        }
+        return false;
+    }
+
+    private function ip_in_cidr( $ip, $cidr ) {
+        list( $subnet, $mask ) = explode( '/', $cidr );
+        $mask = intval( $mask );
+        if ( ! filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) || ! filter_var( $subnet, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) ) { return false; }
+        return ( ip2long( $ip ) >> ( 32 - $mask ) ) === ( ip2long( $subnet ) >> ( 32 - $mask ) );
+    }
+
+    /* ── MCP Resources ─────────────────────────────────────────────────── */
+
+    private function get_resources() {
+        if ( ! is_user_logged_in() && ! did_action( 'rest_api_init' ) ) { return []; }
+        if ( ! current_user_can( 'read' ) ) { return []; }
+        $posts = get_posts( [
+            'numberposts' => 20,
+            'post_status' => 'publish',
+            'post_type'   => [ 'post', 'page' ],
+            'orderby'     => 'date',
+            'order'       => 'DESC',
+        ] );
+        return array_map( function( $p ) {
+            return [
+                'uri'         => 'wordpress://posts/' . $p->ID,
+                'name'        => $p->post_title,
+                'description' => wp_trim_words( $p->post_excerpt ?: wp_strip_all_tags( $p->post_content ), 20 ),
+                'mimeType'    => 'text/plain',
+            ];
+        }, $posts );
+    }
+
+    private function handle_resource_read( $params ) {
+        $uri = $params['uri'] ?? '';
+        if ( preg_match( '/^wordpress:\/\/posts\/(\d+)$/', $uri, $m ) ) {
+            $post = get_post( intval( $m[1] ) );
+            if ( ! $post ) { throw new \Exception( 'Resource not found.' ); }
+            if ( ! current_user_can( 'read_post', $post->ID ) ) { throw new \Exception( 'Permission denied.' ); }
+            return [
+                'contents' => [ [
+                    'uri'      => $uri,
+                    'mimeType' => 'text/plain',
+                    'text'     => $post->post_title . "\n\n" . wp_strip_all_tags( $post->post_content ),
+                ] ],
+            ];
+        }
+        throw new \Exception( 'Unknown resource URI: ' . esc_html( $uri ) );
+    }
+
+    /* ── MCP Prompts ───────────────────────────────────────────────────── */
+
+    private function get_prompts() {
+        return [
+            [ 'name' => 'write_post',         'description' => 'Write a new WordPress post on a given topic.',            'arguments' => [ [ 'name' => 'topic',   'description' => 'The topic to write about.',    'required' => true  ] ] ],
+            [ 'name' => 'seo_audit',           'description' => 'Audit a post for SEO improvements.',                      'arguments' => [ [ 'name' => 'post_id', 'description' => 'The post ID to audit.',         'required' => true  ] ] ],
+            [ 'name' => 'moderate_comments',   'description' => 'Review and moderate all pending comments.',               'arguments' => [] ],
+            [ 'name' => 'summarise_site',      'description' => 'Produce a full summary of the WordPress site\'s state.',  'arguments' => [] ],
+        ];
+    }
+
+    private function handle_prompt_get( $params ) {
+        $name = $params['name'] ?? '';
+        $args = $params['arguments'] ?? [];
+        switch ( $name ) {
+            case 'write_post':
+                $topic = sanitize_text_field( $args['topic'] ?? 'a topic of your choice' );
+                return [ 'description' => 'Write a WordPress post', 'messages' => [ [ 'role' => 'user', 'content' => [ 'type' => 'text', 'text' => "Write a comprehensive, SEO-friendly WordPress blog post about: {$topic}. Include a compelling title, introduction, main body with subheadings, and conclusion. Format the content with proper HTML for WordPress." ] ] ] ];
+            case 'seo_audit':
+                $pid = intval( $args['post_id'] ?? 0 );
+                return [ 'description' => 'SEO audit', 'messages' => [ [ 'role' => 'user', 'content' => [ 'type' => 'text', 'text' => "Use wp_get_seo_meta and wp_get_post to audit post ID {$pid} for SEO quality. Check: title length (50–60 chars), meta description (120–160 chars), focus keyword density, content length (>300 words), heading structure. Provide specific, actionable improvement suggestions." ] ] ] ];
+            case 'moderate_comments':
+                return [ 'description' => 'Moderate pending comments', 'messages' => [ [ 'role' => 'user', 'content' => [ 'type' => 'text', 'text' => "Use wp_get_pending_comments to list all pending comments. For each, decide whether to approve (wp_approve_comment), trash (wp_trash_comment), or mark as spam (wp_spam_comment). Flag comments with suspicious links, generic text, or irrelevant content as spam. Approve genuine, on-topic comments." ] ] ] ];
+            case 'summarise_site':
+                return [ 'description' => 'Site state summary', 'messages' => [ [ 'role' => 'user', 'content' => [ 'type' => 'text', 'text' => "Use wp_get_site_info, wp_count_posts, wp_get_plugins, wp_get_active_theme, and wp_get_site_health to produce a comprehensive summary of this WordPress site. Include: site name, URL, WP version, PHP version, active theme, plugin count, total post counts by type, and any health warnings." ] ] ] ];
+            default:
+                throw new \Exception( 'Prompt not found: ' . esc_html( $name ) );
+        }
+    }
+
+    /**
+     * Recursively ensure JSON Schema objects encode as {} not [] when empty.
+     * PHP converts empty arrays to JSON arrays; MCP clients require objects.
+     */
+    private function normalize_json_schema( $schema ) {
+        if ( ! is_array( $schema ) ) {
+            return $schema;
+        }
+        if ( array_key_exists( 'properties', $schema ) ) {
+            if ( [] === $schema['properties'] ) {
+                $schema['properties'] = new \stdClass();
+            } elseif ( is_array( $schema['properties'] ) ) {
+                foreach ( $schema['properties'] as &$prop ) {
+                    $prop = ( [] === $prop ) ? new \stdClass() : $this->normalize_json_schema( $prop );
+                }
+                unset( $prop );
+            }
+        }
+        return $schema;
+    }
+}

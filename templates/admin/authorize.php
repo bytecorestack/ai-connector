@@ -1,0 +1,99 @@
+<?php
+if ( ! defined( 'ABSPATH' ) ) { exit; }
+// phpcs:disable WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedVariableFound
+/**
+ * Variables set by OAuth\Server before including:
+ * $client, $scope, $error (optional), $state, $code_challenge, $code_challenge_method, $redirect_uri
+ */
+?>
+<!DOCTYPE html>
+<html <?php language_attributes(); ?>>
+<head>
+    <meta charset="<?php bloginfo( 'charset' ); ?>">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title><?php esc_html_e( 'Authorize Access', 'bcs-mcp-manager' ); ?> &mdash; <?php bloginfo( 'name' ); ?></title>
+    <?php wp_head(); ?>
+</head>
+<body class="bcsmcp-oauth-authorize">
+
+<div class="bcsmcp-auth-wrap">
+    <div class="bcsmcp-auth-card">
+
+        <div class="bcsmcp-auth-logo">
+            <span class="bcsmcp-auth-logo-text">AI Connector</span>
+        </div>
+
+        <?php if ( ! empty( $error ) ) : ?>
+            <div class="bcsmcp-auth-error">
+                <?php echo esc_html( $error ); ?>
+            </div>
+        <?php endif; ?>
+
+        <h1 class="bcsmcp-auth-title"><?php esc_html_e( 'Authorization Request', 'bcs-mcp-manager' ); ?></h1>
+        <p class="bcsmcp-auth-sub">
+            <?php
+            /* translators: %s: Name of the OAuth client/application requesting access. */
+            // phpcs:disable WordPress.WP.I18n.MissingTranslatorsComment
+            printf(
+                esc_html__( '%s is requesting access to your WordPress site.', 'bcs-mcp-manager' ),
+                '<span class="bcsmcp-auth-client-name">' . esc_html( $client['client_name'] ?? 'Unknown Client' ) . '</span>'
+            );
+            // phpcs:enable WordPress.WP.I18n.MissingTranslatorsComment
+            ?>
+        </p>
+
+        <?php
+        $current_user = wp_get_current_user();
+        $avatar       = get_avatar_url( $current_user->ID, [ 'size' => 36 ] );
+        ?>
+        <div class="bcsmcp-auth-user">
+            <img src="<?php echo esc_url( $avatar ); ?>" alt="<?php echo esc_attr( $current_user->display_name ); ?>">
+            <div>
+                <div class="name"><?php echo esc_html( $current_user->display_name ); ?></div>
+                <div class="email"><?php echo esc_html( $current_user->user_email ); ?></div>
+            </div>
+        </div>
+
+        <div class="bcsmcp-auth-scopes">
+            <h3><?php esc_html_e( 'This will allow', 'bcs-mcp-manager' ); ?></h3>
+            <ul>
+                <li>
+                    <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
+                    <?php esc_html_e( 'Read and write posts, pages, and media', 'bcs-mcp-manager' ); ?>
+                </li>
+                <li>
+                    <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
+                    <?php esc_html_e( 'Manage categories, tags, and menus', 'bcs-mcp-manager' ); ?>
+                </li>
+                <li>
+                    <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
+                    <?php esc_html_e( 'Access site information and settings', 'bcs-mcp-manager' ); ?>
+                </li>
+            </ul>
+        </div>
+
+        <form method="POST" action="<?php echo esc_url( home_url( '/authorize' ) ); ?>">
+            <?php wp_nonce_field( 'bcs_mcp_authorize' ); ?>
+            <input type="hidden" name="client_id"             value="<?php echo esc_attr( $client['client_id'] ?? '' ); ?>">
+            <input type="hidden" name="redirect_uri"          value="<?php echo esc_attr( $redirect_uri ?? '' ); ?>">
+            <input type="hidden" name="state"                 value="<?php echo esc_attr( $state ?? '' ); ?>">
+            <input type="hidden" name="code_challenge"        value="<?php echo esc_attr( $code_challenge ?? '' ); ?>">
+            <input type="hidden" name="code_challenge_method" value="<?php echo esc_attr( $code_challenge_method ?? 'S256' ); ?>">
+            <input type="hidden" name="scope"                 value="<?php echo esc_attr( $scope ?? '' ); ?>">
+
+            <div class="bcsmcp-auth-actions">
+                <button type="submit" name="action" value="deny"  class="bcsmcp-btn bcsmcp-btn-secondary">
+                    <?php esc_html_e( 'Deny', 'bcs-mcp-manager' ); ?>
+                </button>
+                <button type="submit" name="action" value="allow" class="bcsmcp-btn bcsmcp-btn-primary">
+                    <?php esc_html_e( 'Allow Access', 'bcs-mcp-manager' ); ?>
+                </button>
+            </div>
+        </form>
+
+    </div>
+</div>
+
+<?php wp_footer(); ?>
+</body>
+</html>
