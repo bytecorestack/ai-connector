@@ -19,7 +19,7 @@ $success_today = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM %i 
 // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 $failed_today  = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM %i WHERE DATE(timestamp) = %s AND status = 'error'", $log_table, current_time( 'Y-m-d' ) ) );
 // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
-$top_tools   = $wpdb->get_results( $wpdb->prepare( 'SELECT action, COUNT(*) as cnt FROM %i GROUP BY action ORDER BY cnt DESC LIMIT 5', $log_table ), ARRAY_A ) ?: [];
+$top_tools   = $wpdb->get_results( $wpdb->prepare( 'SELECT action, COUNT(*) as cnt FROM %i GROUP BY action ORDER BY cnt DESC LIMIT 8', $log_table ), ARRAY_A ) ?: [];
 // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 $recent_logs = $wpdb->get_results( $wpdb->prepare( 'SELECT * FROM %i ORDER BY timestamp DESC LIMIT 8', $log_table ), ARRAY_A ) ?: [];
 
@@ -27,11 +27,50 @@ $server           = new \BCS_MCP\MCP\Server();
 $total_tools      = count( $server->get_tools() );
 
 // Active OAuth clients = distinct clients that have a valid (non-expired, non-revoked) refresh token
-$oauth_table = $wpdb->prefix . 'bcs_mcp_oauth';
-// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
-$oauth_clients = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(DISTINCT client_id) FROM %i WHERE record_type = 'token' AND token_type = 'refresh' AND revoked = 0 AND expires_at > %s", $oauth_table, gmdate( 'Y-m-d H:i:s' ) ) );
+$active_clients = \BCS_MCP\MCP\Server::get_active_clients_with_activity();
+$oauth_clients   = count( $active_clients );
 
 $client_colors = [ 'Claude' => '#4f8ef7', 'ChatGPT' => '#10b981', 'Cursor' => '#a855f7', 'Windsurf' => '#0ea5e9', 'Gemini' => '#f59e0b', 'Copilot' => '#f97316', 'Unknown' => '#6b7280' ];
+
+// Setup Health — cheap, no outbound requests; the live reachability checks
+// (REST/OAuth discovery) live behind the "Test Connection" button in Settings
+// so this card stays instant on every dashboard load.
+$health_checks = [
+    [
+        'label'  => __( 'Server enabled', 'bcs-mcp-manager' ),
+        'ok'     => $enabled,
+        'fix_url' => admin_url( 'admin.php?page=bcs-mcp-settings' ),
+    ],
+    [
+        'label'  => __( 'HTTPS active', 'bcs-mcp-manager' ),
+        'ok'     => 'https' === wp_parse_url( home_url(), PHP_URL_SCHEME ),
+        'fix_url' => '',
+    ],
+    [
+        'label'  => __( 'Pretty permalinks', 'bcs-mcp-manager' ),
+        'ok'     => (bool) get_option( 'permalink_structure' ),
+        'fix_url' => admin_url( 'options-permalink.php' ),
+    ],
+    [
+        'label'  => __( 'AI client connected', 'bcs-mcp-manager' ),
+        'ok'     => $oauth_clients > 0,
+        'fix_url' => admin_url( 'admin.php?page=bcs-mcp-settings' ),
+    ],
+    [
+        'key'    => 'active_sessions',
+        'label'  => __( 'Active AI client sessions', 'bcs-mcp-manager' ),
+        'ok'     => $oauth_clients > 0,
+        'fix_url' => admin_url( 'admin.php?page=bcs-mcp-diagnostics' ),
+    ],
+];
+$health_pass_count = count( array_filter( wp_list_pluck( $health_checks, 'ok' ) ) );
+$health_all_pass   = $health_pass_count === count( $health_checks );
+
+// Single consolidated fix target instead of a repeated link per failing row.
+$health_first_fail = null;
+foreach ( $health_checks as $check ) {
+    if ( ! $check['ok'] && $check['fix_url'] ) { $health_first_fail = $check; break; }
+}
 
 $tool_groups = [
     [
@@ -113,6 +152,7 @@ $tool_groups = [
             [ 'name' => 'wp_approve_comment',      'method' => 'PUT',    'path' => '/comments/{id}/approve', 'desc' => 'Approve a pending comment' ],
             [ 'name' => 'wp_spam_comment',         'method' => 'PUT',    'path' => '/comments/{id}/spam',    'desc' => 'Mark a comment as spam' ],
             [ 'name' => 'wp_trash_comment',   'method' => 'PUT', 'path' => '/comments/{id}/trash', 'desc' => 'Trash a comment' ],
+            [ 'name' => 'wp_bulk_delete_comments', 'method' => 'DELETE', 'path' => '/comments/bulk-delete', 'desc' => 'Delete or trash multiple comments by ID' ],
             [ 'name' => 'wp_update_comment', 'method' => 'PUT', 'path' => '/comments/{id}',       'desc' => 'Update comment content or author fields' ],
         ],
     ],
@@ -130,6 +170,7 @@ $tool_groups = [
             [ 'name' => 'wp_assign_user_role',      'method' => 'PUT',    'path' => '/users/{id}/role',       'desc' => 'Change a user\'s role' ],
             [ 'name' => 'wp_get_users_by_role',     'method' => 'GET',    'path' => '/users/by-role/{role}',  'desc' => 'List users filtered by role' ],
             [ 'name' => 'wp_reset_user_password',   'method' => 'POST',   'path' => '/users/{id}/reset-pass', 'desc' => 'Send a password reset email to a user' ],
+            [ 'name' => 'wp_export_users_csv',      'method' => 'GET',    'path' => '/users/export',          'desc' => 'Export all users as CSV text' ],
         ],
     ],
     [
@@ -154,6 +195,7 @@ $tool_groups = [
             [ 'name' => 'wp_update_menu_item',   'method' => 'PUT',    'path' => '/menu-items/{id}',    'desc' => 'Update a menu item' ],
             [ 'name' => 'wp_delete_menu_item',   'method' => 'DELETE', 'path' => '/menu-items/{id}',    'desc' => 'Delete a menu item' ],
             [ 'name' => 'wp_reorder_menu_items', 'method' => 'PUT',    'path' => '/menus/{id}/reorder', 'desc' => 'Reorder menu items' ],
+            [ 'name' => 'wp_duplicate_menu',     'method' => 'POST',   'path' => '/menus/{id}/duplicate', 'desc' => 'Duplicate a nav menu including all its items' ],
             [ 'name' => 'wp_create_menu',               'method' => 'POST',   'path' => '/menus',                   'desc' => 'Create a new navigation menu' ],
             [ 'name' => 'wp_delete_menu',               'method' => 'DELETE', 'path' => '/menus/{id}',              'desc' => 'Delete a navigation menu' ],
             [ 'name' => 'wp_get_nav_menu_locations',    'method' => 'GET',    'path' => '/menus/locations',         'desc' => 'List theme menu locations and assigned menus' ],
@@ -177,8 +219,10 @@ $tool_groups = [
         'label' => 'SEO', 'color' => '#4ade80',
         'icon'  => 'M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z',
         'tools' => [
-            [ 'name' => 'wp_get_seo_meta',    'method' => 'GET', 'path' => '/posts/{id}/seo', 'desc' => 'Get SEO meta (Yoast / Rank Math)' ],
+            [ 'name' => 'wp_get_seo_meta',    'method' => 'GET', 'path' => '/posts/{id}/seo', 'desc' => 'Get SEO meta (6 SEO plugins supported)' ],
             [ 'name' => 'wp_update_seo_meta', 'method' => 'PUT', 'path' => '/posts/{id}/seo', 'desc' => 'Update SEO meta for a post' ],
+            [ 'name' => 'seo_bulk_get_meta',    'method' => 'GET', 'path' => '/seo/bulk-meta', 'desc' => 'Get SEO meta for multiple posts at once' ],
+            [ 'name' => 'seo_get_site_settings', 'method' => 'GET', 'path' => '/seo/settings',  'desc' => 'Get site-wide SEO settings' ],
         ],
     ],
     [
@@ -188,6 +232,8 @@ $tool_groups = [
             [ 'name' => 'wp_get_site_info',       'method' => 'GET',  'path' => '/site',           'desc' => 'Get basic site information' ],
             [ 'name' => 'wp_search',              'method' => 'GET',  'path' => '/search',         'desc' => 'Search WordPress content' ],
             [ 'name' => 'wp_get_site_health',     'method' => 'GET',  'path' => '/site/health',    'desc' => 'Get site health info' ],
+            [ 'name' => 'wp_get_multisite_info',  'method' => 'GET',  'path' => '/site/multisite', 'desc' => 'Get multisite status and network sites' ],
+            [ 'name' => 'wp_get_site_health_tests', 'method' => 'GET', 'path' => '/site/health/tests', 'desc' => 'Run the full Site Health diagnostic tests' ],
             [ 'name' => 'wp_get_option',          'method' => 'GET',  'path' => '/options/{name}',   'desc' => 'Get a WordPress option value' ],
             [ 'name' => 'wp_get_plugin_settings', 'method' => 'GET',  'path' => '/options/plugin',   'desc' => 'Get plugin option values by slug' ],
             [ 'name' => 'wp_send_email',          'method' => 'POST', 'path' => '/email',            'desc' => 'Send an email via wp_mail' ],
@@ -211,6 +257,7 @@ $tool_groups = [
         'label' => 'Cache', 'color' => '#f97316',
         'icon'  => 'M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2m-2-4h.01M17 16h.01',
         'tools' => [
+            [ 'name' => 'wp_get_cache_status', 'method' => 'GET',    'path' => '/cache/status',          'desc' => 'Detect active page-caching and object-caching plugins' ],
             [ 'name' => 'wp_get_transient',    'method' => 'GET',    'path' => '/cache/transient/{key}', 'desc' => 'Get a transient value' ],
             [ 'name' => 'wp_set_transient',    'method' => 'PUT',    'path' => '/cache/transient/{key}', 'desc' => 'Set a transient value with expiration' ],
             [ 'name' => 'wp_delete_transient', 'method' => 'DELETE', 'path' => '/cache/transient/{key}', 'desc' => 'Delete a transient' ],
@@ -263,6 +310,9 @@ $tool_groups = [
             [ 'name' => 'wc_create_product_attribute', 'method' => 'POST',   'path' => '/wc/attributes',                   'desc' => 'Create a new global product attribute' ],
             [ 'name' => 'wc_get_attribute_terms',      'method' => 'GET',    'path' => '/wc/attributes/{id}/terms',        'desc' => 'List terms for a product attribute' ],
             [ 'name' => 'wc_set_product_attributes',   'method' => 'PUT',    'path' => '/wc/products/{id}/attributes',     'desc' => 'Set attributes on a product' ],
+            [ 'name' => 'wc_get_subscriptions',   'method' => 'GET', 'path' => '/wc/subscriptions',             'desc' => 'List WooCommerce subscriptions' ],
+            [ 'name' => 'wc_cancel_subscription', 'method' => 'PUT', 'path' => '/wc/subscriptions/{id}/cancel', 'desc' => 'Cancel a subscription' ],
+            [ 'name' => 'wc_get_bookings',        'method' => 'GET', 'path' => '/wc/bookings',                  'desc' => 'List WooCommerce bookings' ],
         ],
     ],
     [
@@ -311,6 +361,113 @@ $tool_groups = [
         'tools' => [
             [ 'name' => 'gf_get_forms',   'method' => 'GET', 'path' => '/gf/forms',              'desc' => 'List Gravity Forms' ],
             [ 'name' => 'gf_get_entries', 'method' => 'GET', 'path' => '/gf/forms/{id}/entries', 'desc' => 'Get entries for a Gravity Form' ],
+            [ 'name' => 'wpforms_get_forms',   'method' => 'GET', 'path' => '/wpforms/forms',              'desc' => 'List WPForms forms' ],
+            [ 'name' => 'wpforms_get_entries', 'method' => 'GET', 'path' => '/wpforms/forms/{id}/entries', 'desc' => 'Get entries for a WPForms form' ],
+            [ 'name' => 'cf7_get_forms', 'method' => 'GET', 'path' => '/cf7/forms',      'desc' => 'List all Contact Form 7 forms' ],
+            [ 'name' => 'cf7_get_form',  'method' => 'GET', 'path' => '/cf7/forms/{id}', 'desc' => 'Get a single Contact Form 7 form\'s fields and mail settings' ],
+            [ 'name' => 'ninjaforms_get_forms',   'method' => 'GET', 'path' => '/ninjaforms/forms',              'desc' => 'List all Ninja Forms forms' ],
+            [ 'name' => 'ninjaforms_get_entries', 'method' => 'GET', 'path' => '/ninjaforms/forms/{id}/entries', 'desc' => 'Get submissions for a Ninja Forms form' ],
+        ],
+    ],
+    [
+        'label' => 'Backup & Migration', 'color' => '#22c55e', 'addon' => true,
+        'icon'  => 'M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5 5-5M12 15V3',
+        'tools' => [
+            [ 'name' => 'backup_list_backups', 'method' => 'GET',  'path' => '/backup/backups',       'desc' => 'List UpdraftPlus backup sets' ],
+            [ 'name' => 'backup_run_backup',    'method' => 'POST', 'path' => '/backup/run',           'desc' => 'Trigger a new UpdraftPlus backup' ],
+            [ 'name' => 'backup_get_status',    'method' => 'GET',  'path' => '/backup/status',        'desc' => 'Check if a backup job is running and when the last one completed' ],
+        ],
+    ],
+    [
+        'label' => 'Email / CRM', 'color' => '#eab308', 'addon' => true,
+        'icon'  => 'M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z',
+        'tools' => [
+            [ 'name' => 'fluentcrm_get_contacts',  'method' => 'GET',  'path' => '/fluentcrm/contacts',  'desc' => 'List FluentCRM contacts' ],
+            [ 'name' => 'fluentcrm_add_contact',   'method' => 'POST', 'path' => '/fluentcrm/contacts',  'desc' => 'Create or update a FluentCRM contact by email' ],
+            [ 'name' => 'fluentcrm_get_campaigns', 'method' => 'GET',  'path' => '/fluentcrm/campaigns', 'desc' => 'List FluentCRM email campaigns' ],
+        ],
+    ],
+    [
+        'label' => 'Bricks Builder', 'color' => '#f04e30', 'addon' => true,
+        'icon'  => 'M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z',
+        'tools' => [
+            [ 'name' => 'bricks_get_page_data', 'method' => 'GET',  'path' => '/bricks/pages/{post_id}',        'desc' => 'Get the raw Bricks Builder element tree for a page' ],
+            [ 'name' => 'bricks_clone_page',    'method' => 'POST', 'path' => '/bricks/pages/{post_id}/clone',  'desc' => 'Duplicate a page including its Bricks Builder content' ],
+        ],
+    ],
+    [
+        'label' => 'Divi Builder', 'color' => '#8890fa', 'addon' => true,
+        'icon'  => 'M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z',
+        'tools' => [
+            [ 'name' => 'divi_get_page_data', 'method' => 'GET',  'path' => '/divi/pages/{post_id}',       'desc' => 'Get the raw Divi Builder shortcode content for a page' ],
+            [ 'name' => 'divi_clone_page',    'method' => 'POST', 'path' => '/divi/pages/{post_id}/clone', 'desc' => 'Duplicate a page including its Divi Builder content' ],
+        ],
+    ],
+    [
+        'label' => 'Easy Digital Downloads', 'color' => '#2196f3', 'addon' => true,
+        'icon'  => 'M3 3h2l.4 2M7 13h10l4-8H5.4M7 13L5.4 5M7 13l-2.293 2.293c-.63.63-.184 1.707.707 1.707H17m0 0a2 2 0 100 4 2 2 0 000-4zm-8 2a2 2 0 11-4 0 2 2 0 014 0z',
+        'tools' => [
+            [ 'name' => 'edd_get_products',     'method' => 'GET', 'path' => '/edd/products',  'desc' => 'List Easy Digital Downloads products' ],
+            [ 'name' => 'edd_get_orders',       'method' => 'GET', 'path' => '/edd/orders',    'desc' => 'List Easy Digital Downloads orders' ],
+            [ 'name' => 'edd_get_order',        'method' => 'GET', 'path' => '/edd/orders/{order_id}', 'desc' => 'Get full details of a single order' ],
+            [ 'name' => 'edd_get_customers',    'method' => 'GET', 'path' => '/edd/customers', 'desc' => 'List Easy Digital Downloads customers' ],
+            [ 'name' => 'edd_get_store_stats',  'method' => 'GET', 'path' => '/edd/stats',     'desc' => 'Get store earnings and sales statistics' ],
+        ],
+    ],
+    [
+        'label' => 'LearnDash', 'color' => '#ff6600', 'addon' => true,
+        'icon'  => 'M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422A12.083 12.083 0 0121 15.5V17a2 2 0 01-2 2H5a2 2 0 01-2-2v-1.5c0-2.023.717-3.87 1.84-5.322L12 14z',
+        'tools' => [
+            [ 'name' => 'learndash_get_courses',         'method' => 'GET', 'path' => '/learndash/courses',                     'desc' => 'List all LearnDash courses' ],
+            [ 'name' => 'learndash_get_course_progress', 'method' => 'GET', 'path' => '/learndash/courses/{course_id}/progress', 'desc' => 'Get a user\'s progress on a course' ],
+            [ 'name' => 'learndash_enroll_user',         'method' => 'PUT', 'path' => '/learndash/courses/{course_id}/enroll',   'desc' => 'Enroll or unenroll a user in a course' ],
+        ],
+    ],
+    [
+        'label' => 'MemberPress', 'color' => '#7562e8', 'addon' => true,
+        'icon'  => 'M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z',
+        'tools' => [
+            [ 'name' => 'memberpress_get_memberships', 'method' => 'GET', 'path' => '/memberpress/memberships',      'desc' => 'List all MemberPress membership products' ],
+            [ 'name' => 'memberpress_get_members',     'method' => 'GET', 'path' => '/memberpress/members',          'desc' => 'List MemberPress members with active subscriptions' ],
+            [ 'name' => 'memberpress_get_member',      'method' => 'GET', 'path' => '/memberpress/members/{user_id}', 'desc' => 'Get a single member\'s subscriptions and transactions' ],
+        ],
+    ],
+    [
+        'label' => 'Redirection', 'color' => '#0073aa', 'addon' => true,
+        'icon'  => 'M17 8l4 4m0 0l-4 4m4-4H3',
+        'tools' => [
+            [ 'name' => 'redirection_get_redirects',   'method' => 'GET',    'path' => '/redirects',      'desc' => 'List all URL redirects' ],
+            [ 'name' => 'redirection_create_redirect', 'method' => 'POST',   'path' => '/redirects',      'desc' => 'Create a new URL redirect' ],
+            [ 'name' => 'redirection_delete_redirect', 'method' => 'DELETE', 'path' => '/redirects/{id}', 'desc' => 'Delete a URL redirect by ID' ],
+        ],
+    ],
+    [
+        'label' => 'BuddyPress', 'color' => '#d63e3e', 'addon' => true,
+        'icon'  => 'M17 20h5v-2a4 4 0 00-3-3.87M9 20H4v-2a4 4 0 013-3.87m6-1.13a4 4 0 100-8 4 4 0 000 8zm6 3a4 4 0 00-3-3.87M7 8a4 4 0 013.87-1',
+        'tools' => [
+            [ 'name' => 'bp_get_members',       'method' => 'GET',  'path' => '/bp/members',              'desc' => 'List community members with last-active time' ],
+            [ 'name' => 'bp_get_member_profile', 'method' => 'GET',  'path' => '/bp/members/{id}/profile',  'desc' => 'Get a member\'s extended profile fields' ],
+            [ 'name' => 'bp_get_activity',       'method' => 'GET',  'path' => '/bp/activity',              'desc' => 'List recent activity stream items' ],
+            [ 'name' => 'bp_post_activity',      'method' => 'POST', 'path' => '/bp/activity',              'desc' => 'Post a new activity update' ],
+            [ 'name' => 'bp_get_groups',         'method' => 'GET',  'path' => '/bp/groups',                'desc' => 'List groups with member counts' ],
+            [ 'name' => 'bp_create_group',       'method' => 'POST', 'path' => '/bp/groups',                'desc' => 'Create a new group' ],
+            [ 'name' => 'bp_get_group_members',  'method' => 'GET',  'path' => '/bp/groups/{id}/members',   'desc' => 'List the members of a group' ],
+            [ 'name' => 'bp_get_friends',        'method' => 'GET',  'path' => '/bp/members/{id}/friends',  'desc' => 'List a user\'s friend connections' ],
+        ],
+    ],
+    [
+        'label' => 'The Events Calendar', 'color' => '#334aff', 'addon' => true,
+        'icon'  => 'M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z',
+        'tools' => [
+            [ 'name' => 'tec_get_events',     'method' => 'GET',    'path' => '/events',              'desc' => 'List events (upcoming by default)' ],
+            [ 'name' => 'tec_get_event',      'method' => 'GET',    'path' => '/events/{id}',         'desc' => 'Get full details of a single event' ],
+            [ 'name' => 'tec_create_event',   'method' => 'POST',   'path' => '/events',              'desc' => 'Create a new event' ],
+            [ 'name' => 'tec_update_event',   'method' => 'PUT',    'path' => '/events/{id}',         'desc' => 'Update an event\'s title, content, or dates' ],
+            [ 'name' => 'tec_delete_event',   'method' => 'DELETE', 'path' => '/events/{id}',         'desc' => 'Delete or trash an event' ],
+            [ 'name' => 'tec_get_venues',     'method' => 'GET',    'path' => '/events/venues',       'desc' => 'List venues' ],
+            [ 'name' => 'tec_create_venue',   'method' => 'POST',   'path' => '/events/venues',       'desc' => 'Create a new venue' ],
+            [ 'name' => 'tec_get_organizers', 'method' => 'GET',    'path' => '/events/organizers',   'desc' => 'List organizers' ],
+            [ 'name' => 'tec_get_categories', 'method' => 'GET',    'path' => '/events/categories',   'desc' => 'List event categories' ],
         ],
     ],
 ];
@@ -365,114 +522,201 @@ usort( $tool_groups, fn( $a, $b ) => (int) ! empty( $a['addon'] ) - (int) ! empt
             <?php endif; ?>
         </div>
 
-        <!-- ── Stat cards ── -->
-        <div class="bcsmcp-stat-cards">
-            <div class="bcsmcp-stat-card">
-                <div class="bcsmcp-stat-card__icon" style="--card-color:#4f8ef7">
-                    <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
-                </div>
-                <div class="bcsmcp-stat-card__body">
-                    <div class="bcsmcp-stat-card__value"><?php echo esc_html( number_format_i18n( $total_tools ) ); ?></div>
-                    <div class="bcsmcp-stat-card__label"><?php esc_html_e( 'Available Tools', 'bcs-mcp-manager' ); ?></div>
-                </div>
-            </div>
-            <div class="bcsmcp-stat-card">
-                <div class="bcsmcp-stat-card__icon" style="--card-color:#34d399">
-                    <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/></svg>
-                </div>
-                <div class="bcsmcp-stat-card__body">
-                    <div class="bcsmcp-stat-card__value"><?php echo esc_html( number_format_i18n( $total_calls ) ); ?></div>
-                    <div class="bcsmcp-stat-card__label"><?php esc_html_e( 'Calls (90 days)', 'bcs-mcp-manager' ); ?></div>
-                </div>
-            </div>
-            <div class="bcsmcp-stat-card">
-                <div class="bcsmcp-stat-card__icon" style="--card-color:#fbbf24">
-                    <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
-                </div>
-                <div class="bcsmcp-stat-card__body">
-                    <div class="bcsmcp-stat-card__value"><?php echo esc_html( number_format_i18n( $calls_today ) ); ?></div>
-                    <div class="bcsmcp-stat-card__label"><?php esc_html_e( 'Calls Today', 'bcs-mcp-manager' ); ?></div>
-                </div>
-            </div>
-            <div class="bcsmcp-stat-card">
-                <div class="bcsmcp-stat-card__icon" style="--card-color:#34d399">
-                    <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
-                </div>
-                <div class="bcsmcp-stat-card__body">
-                    <div class="bcsmcp-stat-card__value"><?php echo esc_html( number_format_i18n( $success_today ) ); ?></div>
-                    <div class="bcsmcp-stat-card__label"><?php esc_html_e( 'Success Today', 'bcs-mcp-manager' ); ?></div>
-                </div>
-            </div>
-            <div class="bcsmcp-stat-card">
-                <div class="bcsmcp-stat-card__icon" style="--card-color:#f87171">
-                    <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
-                </div>
-                <div class="bcsmcp-stat-card__body">
-                    <div class="bcsmcp-stat-card__value"><?php echo esc_html( number_format_i18n( $failed_today ) ); ?></div>
-                    <div class="bcsmcp-stat-card__label"><?php esc_html_e( 'Failed Today', 'bcs-mcp-manager' ); ?></div>
-                </div>
-            </div>
-            <div class="bcsmcp-stat-card">
-                <div class="bcsmcp-stat-card__icon" style="--card-color:#f87171">
-                    <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/></svg>
-                </div>
-                <div class="bcsmcp-stat-card__body">
-                    <div class="bcsmcp-stat-card__value"><?php echo esc_html( $oauth_clients ); ?></div>
-                    <div class="bcsmcp-stat-card__label"><?php esc_html_e( 'OAuth Clients', 'bcs-mcp-manager' ); ?></div>
-                </div>
-            </div>
-        </div>
+        <!-- ── Setup Health + Stat cards ── -->
+        <div class="bcsmcp-health-stats-row">
 
-        <!-- ── Recent Activity (full-width, above grid) ── -->
-        <div class="bcsmcp-card">
-            <div class="bcsmcp-card-header" style="display:flex;align-items:center;justify-content:space-between">
-                <h2 class="bcsmcp-card-title">
-                    <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
-                    <?php esc_html_e( 'Recent Activity', 'bcs-mcp-manager' ); ?>
-                </h2>
-                <a href="<?php echo esc_url( admin_url( 'admin.php?page=bcs-mcp-logs' ) ); ?>" class="bcsmcp-btn bcsmcp-btn-ghost bcsmcp-btn-xs">
-                    <?php esc_html_e( 'View all →', 'bcs-mcp-manager' ); ?>
-                </a>
-            </div>
-            <div class="bcsmcp-card-body" style="padding:0">
-                <?php if ( empty( $recent_logs ) ) : ?>
-                    <div class="bcsmcp-empty-state" style="padding:32px 20px">
-                        <svg width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
-                        <p><?php esc_html_e( 'No activity yet. Connect an AI client to get started.', 'bcs-mcp-manager' ); ?></p>
-                    </div>
-                <?php else : ?>
-                    <div class="bcsmcp-activity-list">
-                        <?php foreach ( $recent_logs as $log ) :
-                            $is_error    = $log['status'] === 'error';
-                            $client      = $log['mcp_server'] ?: 'Unknown';
-                            $client_disp = ( $client === 'AI Connector' ) ? 'Unknown' : $client;
-                            $ct_color    = $client_colors[ $client_disp ] ?? '#6b7280';
+            <!-- Setup Health -->
+            <div class="bcsmcp-card bcsmcp-health-card">
+                <div class="bcsmcp-card-header" style="display:flex;align-items:center;justify-content:space-between">
+                    <h2 class="bcsmcp-card-title">
+                        <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z"/></svg>
+                        <?php esc_html_e( 'Setup Health', 'bcs-mcp-manager' ); ?>
+                    </h2>
+                    <span class="bcsmcp-badge bcsmcp-badge--<?php echo $health_all_pass ? 'success' : 'warning'; ?>">
+                        <?php
+                        if ( $health_all_pass ) {
+                            esc_html_e( 'All good', 'bcs-mcp-manager' );
+                        } else {
+                            /* translators: 1: Number of setup checks currently passing. 2: Total number of setup checks. */
+                            printf( esc_html__( '%1$d/%2$d ready', 'bcs-mcp-manager' ), (int) $health_pass_count, count( $health_checks ) );
+                        }
                         ?>
-                        <div class="bcsmcp-activity-item">
-                            <div class="bcsmcp-activity-item__dot <?php echo $is_error ? 'is-error' : ''; ?>"></div>
-                            <div class="bcsmcp-activity-item__body">
-                                <code class="bcsmcp-code bcsmcp-code--sm"><?php echo esc_html( $log['action'] ); ?></code>
-                                <span class="bcsmcp-client-tag" style="--ct-color:<?php echo esc_attr( $ct_color ); ?>"><?php echo esc_html( $client_disp ); ?></span>
-                                <span class="bcsmcp-activity-item__time"><?php echo esc_html( human_time_diff( strtotime( $log['timestamp'] ) ) ); ?> ago</span>
-                            </div>
-                            <span class="bcsmcp-badge bcsmcp-badge--<?php echo $is_error ? 'danger' : 'success'; ?>" style="font-size:.7rem">
-                                <?php echo esc_html( ucfirst( $log['status'] ) ); ?>
+                    </span>
+                </div>
+                <div class="bcsmcp-card-body">
+                    <div class="bcsmcp-health-list">
+                        <?php foreach ( $health_checks as $check ) : ?>
+                        <div class="bcsmcp-health-row <?php echo $check['ok'] ? 'is-ok' : 'is-warn'; ?>">
+                            <span class="bcsmcp-health-row__icon">
+                                <?php if ( $check['ok'] ) : ?>
+                                <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
+                                <?php else : ?>
+                                <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+                                <?php endif; ?>
+                            </span>
+                            <span class="bcsmcp-health-row__label"><?php echo esc_html( $check['label'] ); ?></span>
+                            <span class="bcsmcp-health-row__status">
+                                <?php echo $check['ok'] ? esc_html__( 'Ready', 'bcs-mcp-manager' ) : esc_html__( 'Needs attention', 'bcs-mcp-manager' ); ?>
                             </span>
                         </div>
                         <?php endforeach; ?>
                     </div>
-                <?php endif; ?>
+                    <div class="bcsmcp-health-footer">
+                        <?php if ( $health_first_fail ) : ?>
+                        <a href="<?php echo esc_url( $health_first_fail['fix_url'] ); ?>" class="bcsmcp-btn bcsmcp-btn-secondary bcsmcp-btn-xs">
+                            <?php esc_html_e( 'Fix now →', 'bcs-mcp-manager' ); ?>
+                        </a>
+                        <?php endif; ?>
+                        <a href="<?php echo esc_url( admin_url( 'admin.php?page=bcs-mcp-diagnostics' ) ); ?>" class="bcsmcp-btn bcsmcp-btn-ghost bcsmcp-btn-xs">
+                            <?php esc_html_e( 'Run full connection test →', 'bcs-mcp-manager' ); ?>
+                        </a>
+                    </div>
+                </div>
             </div>
+
+            <!-- Stat cards -->
+            <div class="bcsmcp-stat-cards">
+                <div class="bcsmcp-stat-card">
+                    <div class="bcsmcp-stat-card__icon" style="--card-color:#4f8ef7">
+                        <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
+                    </div>
+                    <div class="bcsmcp-stat-card__body">
+                        <div class="bcsmcp-stat-card__value"><?php echo esc_html( number_format_i18n( $total_tools ) ); ?></div>
+                        <div class="bcsmcp-stat-card__label"><?php esc_html_e( 'Available Tools', 'bcs-mcp-manager' ); ?></div>
+                    </div>
+                </div>
+                <div class="bcsmcp-stat-card">
+                    <div class="bcsmcp-stat-card__icon" style="--card-color:#34d399">
+                        <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/></svg>
+                    </div>
+                    <div class="bcsmcp-stat-card__body">
+                        <div class="bcsmcp-stat-card__value"><?php echo esc_html( number_format_i18n( $total_calls ) ); ?></div>
+                        <div class="bcsmcp-stat-card__label"><?php esc_html_e( 'Calls (90 days)', 'bcs-mcp-manager' ); ?></div>
+                    </div>
+                </div>
+                <div class="bcsmcp-stat-card">
+                    <div class="bcsmcp-stat-card__icon" style="--card-color:#fbbf24">
+                        <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+                    </div>
+                    <div class="bcsmcp-stat-card__body">
+                        <div class="bcsmcp-stat-card__value"><?php echo esc_html( number_format_i18n( $calls_today ) ); ?></div>
+                        <div class="bcsmcp-stat-card__label"><?php esc_html_e( 'Calls Today', 'bcs-mcp-manager' ); ?></div>
+                    </div>
+                </div>
+                <div class="bcsmcp-stat-card">
+                    <div class="bcsmcp-stat-card__icon" style="--card-color:#34d399">
+                        <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
+                    </div>
+                    <div class="bcsmcp-stat-card__body">
+                        <div class="bcsmcp-stat-card__value"><?php echo esc_html( number_format_i18n( $success_today ) ); ?></div>
+                        <div class="bcsmcp-stat-card__label"><?php esc_html_e( 'Success Today', 'bcs-mcp-manager' ); ?></div>
+                    </div>
+                </div>
+                <div class="bcsmcp-stat-card">
+                    <div class="bcsmcp-stat-card__icon" style="--card-color:#f87171">
+                        <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+                    </div>
+                    <div class="bcsmcp-stat-card__body">
+                        <div class="bcsmcp-stat-card__value"><?php echo esc_html( number_format_i18n( $failed_today ) ); ?></div>
+                        <div class="bcsmcp-stat-card__label"><?php esc_html_e( 'Failed Today', 'bcs-mcp-manager' ); ?></div>
+                    </div>
+                </div>
+                <div class="bcsmcp-stat-card">
+                    <div class="bcsmcp-stat-card__icon" style="--card-color:#f87171">
+                        <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/></svg>
+                    </div>
+                    <div class="bcsmcp-stat-card__body">
+                        <div class="bcsmcp-stat-card__value"><?php echo esc_html( $oauth_clients ); ?></div>
+                        <div class="bcsmcp-stat-card__label"><?php esc_html_e( 'OAuth Clients', 'bcs-mcp-manager' ); ?></div>
+                    </div>
+                </div>
+            </div>
+
         </div>
 
-        <!-- ── Main two-column grid ── -->
-        <div class="bcsmcp-dash-grid">
+        <!-- ── Recent Activity + Most Used Tools (2/3 + 1/3, always side by side) ── -->
+        <div class="bcsmcp-activity-tools-row">
 
-            <!-- LEFT: tools only -->
-            <div class="bcsmcp-dash-col bcsmcp-dash-col--main">
+            <div class="bcsmcp-card">
+                <div class="bcsmcp-card-header" style="display:flex;align-items:center;justify-content:space-between">
+                    <h2 class="bcsmcp-card-title">
+                        <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+                        <?php esc_html_e( 'Recent Activity', 'bcs-mcp-manager' ); ?>
+                    </h2>
+                    <a href="<?php echo esc_url( admin_url( 'admin.php?page=bcs-mcp-logs' ) ); ?>" class="bcsmcp-btn bcsmcp-btn-ghost bcsmcp-btn-xs">
+                        <?php esc_html_e( 'View all →', 'bcs-mcp-manager' ); ?>
+                    </a>
+                </div>
+                <div class="bcsmcp-card-body" style="padding:0">
+                    <?php if ( empty( $recent_logs ) ) : ?>
+                        <div class="bcsmcp-empty-state" style="padding:32px 20px">
+                            <svg width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
+                            <p><?php esc_html_e( 'No activity yet. Connect an AI client to get started.', 'bcs-mcp-manager' ); ?></p>
+                        </div>
+                    <?php else : ?>
+                        <div class="bcsmcp-activity-list">
+                            <?php foreach ( $recent_logs as $log ) :
+                                $is_error    = $log['status'] === 'error';
+                                $client      = $log['mcp_server'] ?: 'Unknown';
+                                $client_disp = ( $client === 'ByteCoreStack - MCP Connector for AI Tools' ) ? 'Unknown' : $client;
+                                $ct_color    = $client_colors[ $client_disp ] ?? '#6b7280';
+                            ?>
+                            <div class="bcsmcp-activity-item">
+                                <div class="bcsmcp-activity-item__dot <?php echo $is_error ? 'is-error' : ''; ?>"></div>
+                                <div class="bcsmcp-activity-item__body">
+                                    <code class="bcsmcp-code bcsmcp-code--sm"><?php echo esc_html( $log['action'] ); ?></code>
+                                    <span class="bcsmcp-client-tag" style="--ct-color:<?php echo esc_attr( $ct_color ); ?>"><?php echo esc_html( $client_disp ); ?></span>
+                                    <span class="bcsmcp-activity-item__time"><?php echo esc_html( human_time_diff( strtotime( $log['timestamp'] ) ) ); ?> ago</span>
+                                </div>
+                                <span class="bcsmcp-badge bcsmcp-badge--<?php echo $is_error ? 'danger' : 'success'; ?>" style="font-size:.7rem">
+                                    <?php echo esc_html( ucfirst( $log['status'] ) ); ?>
+                                </span>
+                            </div>
+                            <?php endforeach; ?>
+                        </div>
+                    <?php endif; ?>
+                </div>
+            </div>
 
-                <!-- Tool Groups -->
-                <div class="bcsmcp-card">
+            <div class="bcsmcp-card">
+                <div class="bcsmcp-card-header">
+                    <h2 class="bcsmcp-card-title">
+                        <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z"/></svg>
+                        <?php esc_html_e( 'Most Used Tools', 'bcs-mcp-manager' ); ?>
+                    </h2>
+                </div>
+                <div class="bcsmcp-card-body" style="<?php echo empty( $top_tools ) ? 'padding:0' : ''; ?>">
+                    <?php if ( empty( $top_tools ) ) : ?>
+                        <div class="bcsmcp-empty-state" style="padding:32px 20px">
+                            <svg width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z"/></svg>
+                            <p><?php esc_html_e( 'No tool calls yet.', 'bcs-mcp-manager' ); ?></p>
+                        </div>
+                    <?php else : ?>
+                        <?php
+                        $max_cnt = (int) ( $top_tools[0]['cnt'] ?? 1 );
+                        foreach ( $top_tools as $i => $t ) :
+                            $pct = $max_cnt > 0 ? round( $t['cnt'] / $max_cnt * 100 ) : 0;
+                            $colors = [ '#4f8ef7', '#34d399', '#fbbf24', '#f87171', '#a78bfa', '#22d3ee', '#fb923c', '#f472b6' ];
+                            $color  = $colors[ $i ] ?? '#4f8ef7';
+                        ?>
+                        <div class="bcsmcp-top-tool">
+                            <div class="bcsmcp-top-tool__header">
+                                <code class="bcsmcp-code bcsmcp-code--xs"><?php echo esc_html( $t['action'] ); ?></code>
+                                <span style="font-size:.75rem;color:var(--bcsmcp-text-muted)"><?php echo esc_html( number_format_i18n( (int) $t['cnt'] ) ); ?></span>
+                            </div>
+                            <div class="bcsmcp-top-tool__bar">
+                                <div class="bcsmcp-top-tool__fill" style="width:<?php echo esc_attr( $pct ); ?>%;background:<?php echo esc_attr( $color ); ?>"></div>
+                            </div>
+                        </div>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                </div>
+            </div>
+
+        </div>
+
+        <!-- Tool Groups (full width) -->
+        <div class="bcsmcp-card">
                     <div class="bcsmcp-card-header" style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap">
                         <div>
                             <h2 class="bcsmcp-card-title">
@@ -530,79 +774,9 @@ usort( $tool_groups, fn( $a, $b ) => (int) ! empty( $a['addon'] ) - (int) ! empt
                     </div>
                     <div class="bcsmcp-tools-note">
                         <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-                        <?php esc_html_e( 'WooCommerce, ACF, Elementor, and Gravity Forms tools only appear when those plugins are active on your site.', 'bcs-mcp-manager' ); ?>
+                        <?php esc_html_e( 'Tools for WooCommerce, ACF, Elementor, Bricks, Divi, forms plugins, MemberPress, LearnDash, Easy Digital Downloads, Redirection, UpdraftPlus, FluentCRM, BuddyPress, and The Events Calendar only appear when the matching plugin is active on your site.', 'bcs-mcp-manager' ); ?>
                     </div>
                 </div>
-
-            </div>
-
-            <!-- RIGHT: connectors + top tools + quick connect -->
-            <div class="bcsmcp-dash-col bcsmcp-dash-col--side">
-
-                <!-- Top Tools -->
-                <?php if ( ! empty( $top_tools ) ) : ?>
-                <div class="bcsmcp-card">
-                    <div class="bcsmcp-card-header">
-                        <h2 class="bcsmcp-card-title">
-                            <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z"/></svg>
-                            <?php esc_html_e( 'Most Used Tools', 'bcs-mcp-manager' ); ?>
-                        </h2>
-                    </div>
-                    <div class="bcsmcp-card-body" style="padding:12px 20px">
-                        <?php
-                        $max_cnt = (int) ( $top_tools[0]['cnt'] ?? 1 );
-                        foreach ( $top_tools as $i => $t ) :
-                            $pct = $max_cnt > 0 ? round( $t['cnt'] / $max_cnt * 100 ) : 0;
-                            $colors = [ '#4f8ef7', '#34d399', '#fbbf24', '#f87171', '#a78bfa' ];
-                            $color  = $colors[ $i ] ?? '#4f8ef7';
-                        ?>
-                        <div class="bcsmcp-top-tool">
-                            <div class="bcsmcp-top-tool__header">
-                                <code class="bcsmcp-code bcsmcp-code--xs"><?php echo esc_html( $t['action'] ); ?></code>
-                                <span style="font-size:.75rem;color:var(--bcsmcp-text-muted)"><?php echo esc_html( number_format_i18n( (int) $t['cnt'] ) ); ?></span>
-                            </div>
-                            <div class="bcsmcp-top-tool__bar">
-                                <div class="bcsmcp-top-tool__fill" style="width:<?php echo esc_attr( $pct ); ?>%;background:<?php echo esc_attr( $color ); ?>"></div>
-                            </div>
-                        </div>
-                        <?php endforeach; ?>
-                    </div>
-                </div>
-                <?php endif; ?>
-
-                <!-- Quick Connect -->
-                <div class="bcsmcp-card">
-                    <div class="bcsmcp-card-header">
-                        <h2 class="bcsmcp-card-title">
-                            <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
-                            <?php esc_html_e( 'Quick Connect', 'bcs-mcp-manager' ); ?>
-                        </h2>
-                    </div>
-                    <div class="bcsmcp-card-body" style="padding:12px 20px 20px">
-                        <p class="bcsmcp-help" style="margin:0 0 14px"><?php esc_html_e( 'Add this MCP server to your AI client in one step:', 'bcs-mcp-manager' ); ?></p>
-
-                        <div class="bcsmcp-qc-clients">
-                            <?php
-                            $clients = [
-                                [ 'name' => 'Claude.ai',      'step' => __( 'Settings → Integrations → Add integration → Custom MCP', 'bcs-mcp-manager' ) ],
-                                [ 'name' => 'Claude Desktop', 'step' => __( 'claude_desktop_config.json → mcpServers', 'bcs-mcp-manager' ) ],
-                                [ 'name' => 'Cursor',         'step' => __( 'Settings → MCP → Add New Server → HTTP', 'bcs-mcp-manager' ) ],
-                                [ 'name' => 'ChatGPT',        'step' => __( 'Settings → Connectors → MCP Server', 'bcs-mcp-manager' ) ],
-                            ];
-                            foreach ( $clients as $c ) : ?>
-                            <div class="bcsmcp-qc-client">
-                                <div class="bcsmcp-qc-client__name"><?php echo esc_html( $c['name'] ); ?></div>
-                                <div class="bcsmcp-qc-client__step"><?php echo esc_html( $c['step'] ); ?></div>
-                            </div>
-                            <?php endforeach; ?>
-                        </div>
-
-                    </div>
-                </div>
-
-            </div>
-
-        </div><!-- .bcsmcp-dash-grid -->
 
     </div><!-- .bcsmcp-dash-body -->
 

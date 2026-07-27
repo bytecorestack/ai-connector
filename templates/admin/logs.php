@@ -7,7 +7,9 @@ $table = $wpdb->prefix . 'bcs_mcp_logs';
 
 $client_colors = [ 'Claude' => '#4f8ef7', 'ChatGPT' => '#34d399', 'Cursor' => '#a78bfa', 'Windsurf' => '#38bdf8', 'Gemini' => '#fbbf24' ];
 
-$per_page      = 20;
+$allowed_per_page = [ 10, 20, 50, 100 ];
+$per_page      = absint( wp_unslash( $_GET['per_page'] ?? '20' ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.MissingUnslash,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized,WordPress.Security.NonceVerification.Recommended
+$per_page      = in_array( $per_page, $allowed_per_page, true ) ? $per_page : 20;
 // phpcs:disable WordPress.Security.NonceVerification.Recommended
 $current_page  = max( 1, absint( wp_unslash( $_GET['paged'] ?? '1' ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.MissingUnslash,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
 $offset        = ( $current_page - 1 ) * $per_page;
@@ -51,7 +53,7 @@ $total_pages = max( 1, (int) ceil( $total / $per_page ) );
 
 // Distinct clients for dropdown
 // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,PluginCheck.Security.DirectDB.UnescapedDBParameter
-$distinct_clients = $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT mcp_server FROM %i WHERE mcp_server != '' AND mcp_server != 'AI Connector' ORDER BY mcp_server", $table ) ) ?: [];
+$distinct_clients = $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT mcp_server FROM %i WHERE mcp_server != '' AND mcp_server != 'ByteCoreStack - MCP Connector for AI Tools' ORDER BY mcp_server", $table ) ) ?: [];
 
 $has_filters = $action_filter || $client_filter || $status_filter || $date_from || $date_to;
 ?>
@@ -203,7 +205,7 @@ $has_filters = $action_filter || $client_filter || $status_filter || $date_from 
                     <tbody>
                         <?php foreach ( $logs as $log ) :
                             $client      = $log['mcp_server'] ?: 'Unknown';
-                            $client_disp = ( $client === 'AI Connector' ) ? 'Unknown' : $client;
+                            $client_disp = ( $client === 'ByteCoreStack - MCP Connector for AI Tools' ) ? 'Unknown' : $client;
                             $ct_color    = $client_colors[ $client_disp ] ?? '#7e8fa6';
                             $status      = $log['status'];
                             $badge_type  = 'success' === $status ? 'success' : ( 'error' === $status ? 'danger' : 'info' );
@@ -220,8 +222,9 @@ $has_filters = $action_filter || $client_filter || $status_filter || $date_from 
                                 <td><span class="bcsmcp-client-tag" style="--ct-color:<?php echo esc_attr( $ct_color ); ?>"><?php echo esc_html( $client_disp ); ?></span></td>
                                 <td><span class="bcsmcp-badge bcsmcp-badge--<?php echo esc_attr( $badge_type ); ?>"><?php echo esc_html( ucfirst( $status ) ); ?></span></td>
                                 <td>
-                                    <button class="bcsmcp-btn bcsmcp-btn-ghost bcsmcp-btn-xs bcsmcp-log-view"
+                                    <button class="bcsmcp-btn bcsmcp-btn-secondary bcsmcp-btn-xs bcsmcp-log-view"
                                             data-log="<?php echo esc_attr( wp_json_encode( $log ) ); ?>">
+                                        <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M2.036 12.322a1.012 1.012 0 010-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178z"/><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
                                         <?php esc_html_e( 'View', 'bcs-mcp-manager' ); ?>
                                     </button>
                                 </td>
@@ -231,10 +234,20 @@ $has_filters = $action_filter || $client_filter || $status_filter || $date_from 
                 </table>
             </div>
 
-            <?php if ( $total_pages > 1 ) : ?>
+            <div class="bcsmcp-pagination-bar">
+                <div class="bcsmcp-per-page">
+                    <label for="bcsmcp-per-page"><?php esc_html_e( 'Show', 'bcs-mcp-manager' ); ?></label>
+                    <select id="bcsmcp-per-page" class="bcsmcp-filter-select bcsmcp-filter-select--sm">
+                        <?php foreach ( $allowed_per_page as $pp ) : ?>
+                        <option value="<?php echo esc_attr( $pp ); ?>" <?php selected( $per_page, $pp ); ?>><?php echo esc_html( $pp ); ?></option>
+                        <?php endforeach; ?>
+                    </select>
+                    <span><?php esc_html_e( 'per page', 'bcs-mcp-manager' ); ?></span>
+                </div>
+                <?php if ( $total_pages > 1 ) : ?>
                 <div class="bcsmcp-pagination">
                     <?php
-                    $base_args = array_filter( [ 'page' => 'bcs-mcp-logs', 'action_filter' => $action_filter, 'client_filter' => $client_filter, 'status_filter' => $status_filter, 'date_from' => $date_from, 'date_to' => $date_to, 'orderby' => $orderby !== 'timestamp' ? $orderby : '', 'order' => $order !== 'DESC' ? $order : '' ] );
+                    $base_args = array_filter( [ 'page' => 'bcs-mcp-logs', 'action_filter' => $action_filter, 'client_filter' => $client_filter, 'status_filter' => $status_filter, 'date_from' => $date_from, 'date_to' => $date_to, 'orderby' => $orderby !== 'timestamp' ? $orderby : '', 'order' => $order !== 'DESC' ? $order : '', 'per_page' => $per_page !== 20 ? $per_page : '' ] );
 
                     // Build page list: always show first/last 2 + window of ±2 around current; null = ellipsis.
                     $pages_to_show = [];
@@ -266,7 +279,8 @@ $has_filters = $action_filter || $client_filter || $status_filter || $date_from 
                         <?php endif;
                     endforeach; ?>
                 </div>
-            <?php endif; ?>
+                <?php endif; ?>
+            </div>
         <?php endif; ?>
         </div><!-- #bcsmcp-logs-results -->
     </div>

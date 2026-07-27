@@ -77,7 +77,7 @@ class Server {
 
     public function handle_info( \WP_REST_Request $request ) {
         return new \WP_REST_Response( [
-            'name'       => 'AI Connector',
+            'name'       => 'ByteCoreStack - MCP Connector for AI Tools',
             'version'    => BCS_MCP_VERSION,
             'mcp_url'    => rest_url( 'bcs-mcp/v1/mcp' ),
             'spec'       => '2025-11-25',
@@ -94,7 +94,7 @@ class Server {
         $auth = $this->validate_auth( $request );
         if ( is_wp_error( $auth ) ) {
             $response = $this->json_response( [ 'error' => [ 'code' => -32001, 'message' => $auth->get_error_message() ] ], 401 );
-            $response->header( 'WWW-Authenticate', 'Bearer realm="AI Connector", resource_metadata="' . set_url_scheme( home_url( '/.well-known/oauth-protected-resource' ) ) . '"' );
+            $response->header( 'WWW-Authenticate', 'Bearer realm="ByteCoreStack - MCP Connector for AI Tools", resource_metadata="' . set_url_scheme( home_url( '/.well-known/oauth-protected-resource' ) ) . '"' );
             return $response;
         }
         // Serve legacy SSE transport to any authenticated client (not just Claude).
@@ -137,7 +137,7 @@ class Server {
             $response = $this->json_response( [
                 'error' => [ 'code' => -32001, 'message' => $auth->get_error_message() ],
             ], 401 );
-            $response->header( 'WWW-Authenticate', 'Bearer realm="AI Connector", resource_metadata="' . set_url_scheme( home_url( '/.well-known/oauth-protected-resource' ) ) . '"' );
+            $response->header( 'WWW-Authenticate', 'Bearer realm="ByteCoreStack - MCP Connector for AI Tools", resource_metadata="' . set_url_scheme( home_url( '/.well-known/oauth-protected-resource' ) ) . '"' );
             return $response;
         }
         return $this->json_response( [ 'error' => [ 'code' => -32001, 'message' => 'Use POST for JSON-RPC requests.' ] ], 405 );
@@ -158,7 +158,7 @@ class Server {
             $response = $this->json_response( [
                 'error' => [ 'code' => -32001, 'message' => $auth->get_error_message() ],
             ], 401 );
-            $response->header( 'WWW-Authenticate', 'Bearer realm="AI Connector", resource_metadata="' . set_url_scheme( home_url( '/.well-known/oauth-protected-resource' ) ) . '"' );
+            $response->header( 'WWW-Authenticate', 'Bearer realm="ByteCoreStack - MCP Connector for AI Tools", resource_metadata="' . set_url_scheme( home_url( '/.well-known/oauth-protected-resource' ) ) . '"' );
             return $response;
         }
 
@@ -194,7 +194,7 @@ class Server {
         $auth = $this->validate_auth( $request );
         if ( is_wp_error( $auth ) ) {
             $response = $this->json_response( [ 'error' => [ 'code' => -32001, 'message' => $auth->get_error_message() ] ], 401 );
-            $response->header( 'WWW-Authenticate', 'Bearer realm="AI Connector", resource_metadata="' . set_url_scheme( home_url( '/.well-known/oauth-protected-resource' ) ) . '"' );
+            $response->header( 'WWW-Authenticate', 'Bearer realm="ByteCoreStack - MCP Connector for AI Tools", resource_metadata="' . set_url_scheme( home_url( '/.well-known/oauth-protected-resource' ) ) . '"' );
             return $response;
         }
         $session_id = $request->get_header( 'Mcp-Session-Id' );
@@ -227,7 +227,7 @@ class Server {
                     $result = new \stdClass();
                     break;
                 case 'tools/list':
-                    $raw_tools = $this->get_tools();
+                    $raw_tools = $this->filter_available_tools( $this->get_tools() );
                     foreach ( $raw_tools as &$_t ) {
                         if ( isset( $_t['inputSchema'] ) ) {
                             $_t['inputSchema'] = $this->normalize_json_schema( $_t['inputSchema'] );
@@ -255,7 +255,7 @@ class Server {
                     if ( $is_notification ) { return null; }
                     return [ 'jsonrpc' => '2.0', 'id' => $id, 'error' => [ 'code' => -32601, 'message' => 'Method not found: ' . esc_html( $method ) ] ];
             }
-        } catch ( \Exception $e ) {
+        } catch ( \Throwable $e ) {
             if ( $is_notification ) { return null; }
             return [ 'jsonrpc' => '2.0', 'id' => $id, 'error' => [ 'code' => -32603, 'message' => $e->getMessage() ] ];
         }
@@ -281,7 +281,7 @@ class Server {
                 'logging'   => new \stdClass(),
             ],
             'serverInfo' => [
-                'name'    => 'AI Connector',
+                'name'    => 'ByteCoreStack - MCP Connector for AI Tools',
                 'version' => BCS_MCP_VERSION,
             ],
             '_meta' => [ 'sessionId' => $session_id ],
@@ -300,7 +300,7 @@ class Server {
 
         try {
             $result = $this->execute_tool( $name, $args );
-        } catch ( \Exception $e ) {
+        } catch ( \Throwable $e ) {
             $this->finalize_tool_log( $log_id, 'error', [ 'error' => $e->getMessage() ] );
             throw $e;
         }
@@ -467,25 +467,57 @@ class Server {
     private function detect_client() {
         // Prefer the name from OAuth Dynamic Client Registration (most reliable)
         if ( $this->resolved_client_name ) {
-            $n = strtolower( $this->resolved_client_name );
-            if ( strpos( $n, 'claude' ) !== false || strpos( $n, 'anthropic' ) !== false ) return 'Claude';
-            if ( strpos( $n, 'chatgpt' ) !== false || strpos( $n, 'openai' ) !== false ) return 'ChatGPT';
-            if ( strpos( $n, 'cursor' ) !== false ) return 'Cursor';
-            if ( strpos( $n, 'windsurf' ) !== false ) return 'Windsurf';
-            if ( strpos( $n, 'gemini' ) !== false || strpos( $n, 'google' ) !== false ) return 'Gemini';
-            return $this->resolved_client_name;
+            return self::canonicalize_client_name( $this->resolved_client_name );
         }
-        $ua = isset( $_SERVER['HTTP_USER_AGENT'] ) ? strtolower( sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ) ) : '';
-        if ( strpos( $ua, 'claude' ) !== false || strpos( $ua, 'anthropic' ) !== false ) return 'Claude';
-        if ( strpos( $ua, 'chatgpt' ) !== false || strpos( $ua, 'openai' ) !== false ) return 'ChatGPT';
-        if ( strpos( $ua, 'cursor' ) !== false ) return 'Cursor';
-        if ( strpos( $ua, 'windsurf' ) !== false ) return 'Windsurf';
-        if ( strpos( $ua, 'gemini' ) !== false || strpos( $ua, 'google' ) !== false ) return 'Gemini';
+        $ua = isset( $_SERVER['HTTP_USER_AGENT'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ) : '';
         if ( $ua ) {
-            $parts = explode( '/', $ua );
+            $canon = self::canonicalize_client_name( $ua );
+            if ( $canon !== $ua ) { return $canon; }
+            $parts = explode( '/', strtolower( $ua ) );
             return ucfirst( trim( $parts[0] ) );
         }
         return 'Unknown';
+    }
+
+    /**
+     * Maps a raw client/user-agent string to the short canonical name used
+     * throughout the dashboard (Claude, ChatGPT, etc.), so the "connected
+     * clients" list (keyed by OAuth client_name) and the activity log
+     * (keyed by detect_client()'s output) can be correlated by the same name.
+     */
+    public static function canonicalize_client_name( $name ) {
+        $n = strtolower( (string) $name );
+        if ( strpos( $n, 'claude' ) !== false || strpos( $n, 'anthropic' ) !== false ) return 'Claude';
+        if ( strpos( $n, 'chatgpt' ) !== false || strpos( $n, 'openai' ) !== false ) return 'ChatGPT';
+        if ( strpos( $n, 'cursor' ) !== false ) return 'Cursor';
+        if ( strpos( $n, 'windsurf' ) !== false ) return 'Windsurf';
+        if ( strpos( $n, 'gemini' ) !== false || strpos( $n, 'google' ) !== false ) return 'Gemini';
+        return $name;
+    }
+
+    /**
+     * Clients currently holding a valid session (from Token_Store), each
+     * enriched with a 'last_seen' timestamp pulled from the activity log —
+     * matched via canonicalize_client_name() since the log only stores the
+     * detected short name, not the OAuth client_id. Shared by the dashboard
+     * and diagnostics pages so both show identical connection state.
+     */
+    public static function get_active_clients_with_activity() {
+        global $wpdb;
+        $active_clients = \BCS_MCP\OAuth\Token_Store::get_active_clients();
+        if ( ! $active_clients ) { return []; }
+        $log_table = $wpdb->prefix . 'bcs_mcp_logs';
+        foreach ( $active_clients as &$ac ) {
+            $canon = self::canonicalize_client_name( $ac['client_name'] );
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+            $ac['last_seen'] = $wpdb->get_var( $wpdb->prepare( 'SELECT MAX(timestamp) FROM %i WHERE mcp_server = %s', $log_table, $canon ) );
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+            $ac['total_calls'] = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE mcp_server = %s', $log_table, $canon ) );
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+            $ac['calls_today'] = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE mcp_server = %s AND DATE(timestamp) = %s', $log_table, $canon, current_time( 'Y-m-d' ) ) );
+        }
+        unset( $ac );
+        return $active_clients;
     }
 
     /* ── Tool Definitions ──────────────────────────────────────────────── */
@@ -537,6 +569,7 @@ class Server {
             [ 'name' => 'wp_approve_comment', 'description' => 'Approve a pending comment.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'comment_id' => [ 'type' => 'integer' ] ], 'required' => [ 'comment_id' ] ] ],
             [ 'name' => 'wp_spam_comment', 'description' => 'Mark a comment as spam.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'comment_id' => [ 'type' => 'integer' ] ], 'required' => [ 'comment_id' ] ] ],
             [ 'name' => 'wp_trash_comment', 'description' => 'Trash a comment.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'comment_id' => [ 'type' => 'integer' ] ], 'required' => [ 'comment_id' ] ] ],
+            [ 'name' => 'wp_bulk_delete_comments', 'description' => 'Delete or trash multiple comments by ID in one call.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'comment_ids' => [ 'type' => 'array', 'items' => [ 'type' => 'integer' ] ], 'force' => [ 'type' => 'boolean', 'description' => 'True to permanently delete instead of trash.' ] ], 'required' => [ 'comment_ids' ] ] ],
             // USERS
             [ 'name' => 'wp_get_users', 'description' => 'List WordPress users.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer' ], 'role' => [ 'type' => 'string' ] ] ] ],
             [ 'name' => 'wp_get_user', 'description' => 'Get a single user by ID.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ] ], 'required' => [ 'id' ] ] ],
@@ -556,6 +589,7 @@ class Server {
             [ 'name' => 'wp_get_site_info', 'description' => 'Get basic WordPress site information.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
             [ 'name' => 'wp_search', 'description' => 'Search WordPress content.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'query' => [ 'type' => 'string' ], 'post_type' => [ 'type' => 'string' ] ], 'required' => [ 'query' ] ] ],
             [ 'name' => 'wp_get_site_health', 'description' => 'Get basic WordPress site health info.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
+            [ 'name' => 'wp_get_multisite_info', 'description' => 'Get WordPress multisite status and, if enabled, the list of network sites.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
             // OPTIONS
             [ 'name' => 'wp_get_option', 'description' => 'Get a WordPress option value (allowlisted).', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'name' => [ 'type' => 'string' ] ], 'required' => [ 'name' ] ] ],
             [ 'name' => 'wp_get_plugin_settings', 'description' => 'Get a plugin\'s option values by slug.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'plugin_slug' => [ 'type' => 'string' ] ], 'required' => [ 'plugin_slug' ] ] ],
@@ -566,6 +600,7 @@ class Server {
             [ 'name' => 'wp_update_menu_item', 'description' => 'Update a menu item.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'menu_item_id' => [ 'type' => 'integer' ], 'title' => [ 'type' => 'string' ], 'url' => [ 'type' => 'string' ], 'position' => [ 'type' => 'integer' ] ], 'required' => [ 'menu_item_id' ] ] ],
             [ 'name' => 'wp_delete_menu_item', 'description' => 'Delete a menu item.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'menu_item_id' => [ 'type' => 'integer' ] ], 'required' => [ 'menu_item_id' ] ] ],
             [ 'name' => 'wp_reorder_menu_items', 'description' => 'Reorder menu items.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'menu_id' => [ 'type' => 'integer' ], 'item_order' => [ 'type' => 'array', 'items' => [ 'type' => 'integer' ] ] ], 'required' => [ 'menu_id', 'item_order' ] ] ],
+            [ 'name' => 'wp_duplicate_menu', 'description' => 'Duplicate a nav menu, including all of its items.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'menu_id' => [ 'type' => 'integer' ], 'new_name' => [ 'type' => 'string', 'description' => 'Default: "<original name> (Copy)".' ] ], 'required' => [ 'menu_id' ] ] ],
             // PLUGINS & THEMES
             [ 'name' => 'wp_get_plugins', 'description' => 'List all installed plugins.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
             [ 'name' => 'wp_get_themes', 'description' => 'List all installed themes.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
@@ -573,8 +608,8 @@ class Server {
             [ 'name' => 'wp_get_theme_mods', 'description' => 'Get all theme mods for the active theme.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
             [ 'name' => 'wp_get_custom_css', 'description' => 'Get the active theme\'s custom CSS.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'theme_slug' => [ 'type' => 'string' ] ] ] ],
             // SEO
-            [ 'name' => 'wp_get_seo_meta', 'description' => 'Get SEO meta for a post (Yoast or Rank Math).', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ] ], 'required' => [ 'post_id' ] ] ],
-            [ 'name' => 'wp_update_seo_meta', 'description' => 'Update SEO meta for a post.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'title' => [ 'type' => 'string' ], 'description' => [ 'type' => 'string' ], 'focus_keyword' => [ 'type' => 'string' ], 'noindex' => [ 'type' => 'boolean' ] ], 'required' => [ 'post_id' ] ] ],
+            [ 'name' => 'wp_get_seo_meta', 'description' => 'Get SEO meta for a post (Yoast SEO, Rank Math, AIOSEO, SEOPress, Slim SEO, or The SEO Framework).', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ] ], 'required' => [ 'post_id' ] ] ],
+            [ 'name' => 'wp_update_seo_meta', 'description' => 'Update SEO meta for a post (Yoast SEO, Rank Math, AIOSEO, SEOPress, Slim SEO, or The SEO Framework).', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'title' => [ 'type' => 'string' ], 'description' => [ 'type' => 'string' ], 'focus_keyword' => [ 'type' => 'string' ], 'noindex' => [ 'type' => 'boolean' ] ], 'required' => [ 'post_id' ] ] ],
             // PERMALINKS
             [ 'name' => 'wp_get_permalink_structure', 'description' => 'Get the permalink structure.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ],
             // REVISIONS
@@ -657,6 +692,7 @@ class Server {
         $tools[] = [ 'name' => 'wc_get_product_attributes',  'description' => 'List all global WooCommerce product attributes. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
         $tools[] = [ 'name' => 'wc_create_product_attribute','description' => 'Create a new global WooCommerce product attribute. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'name' => [ 'type' => 'string' ], 'slug' => [ 'type' => 'string' ], 'type' => [ 'type' => 'string', 'enum' => [ 'select', 'text' ] ], 'order_by' => [ 'type' => 'string', 'enum' => [ 'menu_order', 'name', 'name_num', 'id' ] ], 'has_archives' => [ 'type' => 'boolean' ] ], 'required' => [ 'name' ] ] ];
         $tools[] = [ 'name' => 'wc_get_attribute_terms',     'description' => 'List terms (values) for a WooCommerce global product attribute. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'attribute_id' => [ 'type' => 'integer' ] ], 'required' => [ 'attribute_id' ] ] ];
+        $tools[] = [ 'name' => 'wc_delete_product_attribute','description' => 'Delete a global WooCommerce product attribute. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'attribute_id' => [ 'type' => 'integer' ] ], 'required' => [ 'attribute_id' ] ] ];
         $tools[] = [ 'name' => 'wc_set_product_attributes',  'description' => 'Set attributes on a WooCommerce product. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'product_id' => [ 'type' => 'integer' ], 'attributes' => [ 'type' => 'array', 'description' => 'Array of {id?, name?, options[], visible, variation} objects. Use id for global taxonomy attributes, name for custom.', 'items' => [ 'type' => 'object' ] ] ], 'required' => [ 'product_id', 'attributes' ] ] ];
 
         // ── WOOCOMMERCE EXTENDED: SINGLE ORDER + COUPON CRUD ─────────────
@@ -719,7 +755,201 @@ class Server {
         $tools[] = [ 'name' => 'wc_get_payment_gateways',   'description' => 'List all configured WooCommerce payment gateways and their enabled status. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
         $tools[] = [ 'name' => 'wc_get_tax_rates',          'description' => 'List all WooCommerce tax rates and classes. Requires WooCommerce.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
 
+        // ── SEO EXTENDED (YOAST / RANK MATH / AIOSEO / SEOPRESS / SLIM SEO / THE SEO FRAMEWORK) ─────────────────────────────
+        $tools[] = [ 'name' => 'seo_bulk_get_meta',    'description' => 'Get SEO title, meta description, focus keyword, and noindex status for multiple posts at once. Supports Yoast SEO, Rank Math, AIOSEO, SEOPress, Slim SEO, and The SEO Framework. Useful for SEO audits.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_type' => [ 'type' => 'string', 'description' => 'Limit to a post type slug. Default: post.' ], 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'seo_get_site_settings', 'description' => 'Get site-wide SEO settings: title separator and homepage title/description template. Supports Yoast SEO, Rank Math, AIOSEO, SEOPress, Slim SEO, and The SEO Framework.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+
+        // ── CONTACT FORM 7 / WPFORMS ──────────────────────────────────────
+        $tools[] = [ 'name' => 'cf7_get_forms',      'description' => 'List all Contact Form 7 forms. Requires Contact Form 7.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'cf7_get_form',        'description' => 'Get a single Contact Form 7 form\'s fields and mail settings. Requires Contact Form 7.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'form_id' => [ 'type' => 'integer' ] ], 'required' => [ 'form_id' ] ] ];
+        $tools[] = [ 'name' => 'wpforms_get_forms',   'description' => 'List all WPForms forms. Requires WPForms.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'wpforms_get_entries', 'description' => 'Get entries for a WPForms form. Requires WPForms with entry storage (Pro, or Lite entries enabled).', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'form_id' => [ 'type' => 'integer' ], 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ], 'required' => [ 'form_id' ] ] ];
+
+        // ── MEMBERPRESS ────────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'memberpress_get_memberships', 'description' => 'List all MemberPress membership products. Requires MemberPress.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'memberpress_get_members',     'description' => 'List MemberPress members with their active subscriptions. Requires MemberPress.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'memberpress_get_member',      'description' => 'Get a single MemberPress member\'s subscriptions and transaction history. Requires MemberPress.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'user_id' => [ 'type' => 'integer' ] ], 'required' => [ 'user_id' ] ] ];
+
+        // ── LEARNDASH ──────────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'learndash_get_courses',         'description' => 'List all LearnDash courses. Requires LearnDash.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'learndash_get_course_progress',  'description' => 'Get a user\'s progress (percent complete, completed lessons) on a LearnDash course. Requires LearnDash.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'course_id' => [ 'type' => 'integer' ], 'user_id' => [ 'type' => 'integer' ] ], 'required' => [ 'course_id', 'user_id' ] ] ];
+        $tools[] = [ 'name' => 'learndash_enroll_user',          'description' => 'Enroll or unenroll a user in a LearnDash course. Requires LearnDash.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'course_id' => [ 'type' => 'integer' ], 'user_id' => [ 'type' => 'integer' ], 'enroll' => [ 'type' => 'boolean', 'description' => 'true to enroll, false to remove access. Default true.' ] ], 'required' => [ 'course_id', 'user_id' ] ] ];
+
+        // ── EASY DIGITAL DOWNLOADS ─────────────────────────────────────────
+        $tools[] = [ 'name' => 'edd_get_products',    'description' => 'List Easy Digital Downloads products. Requires Easy Digital Downloads.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'edd_get_orders',      'description' => 'List Easy Digital Downloads orders. Requires Easy Digital Downloads.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'status' => [ 'type' => 'string', 'description' => 'e.g. complete, pending, refunded. Default: any.' ], 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'edd_get_order',       'description' => 'Get full details of a single Easy Digital Downloads order. Requires Easy Digital Downloads.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'order_id' => [ 'type' => 'integer' ] ], 'required' => [ 'order_id' ] ] ];
+        $tools[] = [ 'name' => 'edd_get_customers',   'description' => 'List Easy Digital Downloads customers. Requires Easy Digital Downloads.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'edd_get_store_stats',  'description' => 'Get Easy Digital Downloads store statistics: total earnings and sales (all-time and today). Requires Easy Digital Downloads.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+
+        // ── BRICKS BUILDER / DIVI ──────────────────────────────────────────
+        $tools[] = [ 'name' => 'bricks_get_page_data', 'description' => 'Get the raw Bricks Builder element tree for a page. Requires Bricks theme.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ] ], 'required' => [ 'post_id' ] ] ];
+        $tools[] = [ 'name' => 'bricks_clone_page',    'description' => 'Duplicate a page including its Bricks Builder content. Requires Bricks theme.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'new_title' => [ 'type' => 'string' ] ], 'required' => [ 'post_id' ] ] ];
+        $tools[] = [ 'name' => 'divi_get_page_data',   'description' => 'Get the raw Divi Builder shortcode content for a page. Requires Divi theme or Divi Builder plugin.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ] ], 'required' => [ 'post_id' ] ] ];
+        $tools[] = [ 'name' => 'divi_clone_page',      'description' => 'Duplicate a page including its Divi Builder content. Requires Divi theme or Divi Builder plugin.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'post_id' => [ 'type' => 'integer' ], 'new_title' => [ 'type' => 'string' ] ], 'required' => [ 'post_id' ] ] ];
+
+        // ── REDIRECTION ────────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'redirection_get_redirects',   'description' => 'List all URL redirects. Requires the Redirection plugin.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'redirection_create_redirect', 'description' => 'Create a new URL redirect. Requires the Redirection plugin.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'source_url' => [ 'type' => 'string', 'description' => 'Relative source path, e.g. /old-page/.' ], 'target_url' => [ 'type' => 'string', 'description' => 'Destination URL or path.' ], 'status_code' => [ 'type' => 'integer', 'enum' => [ 301, 302 ], 'description' => 'Default 301.' ] ], 'required' => [ 'source_url', 'target_url' ] ] ];
+        $tools[] = [ 'name' => 'redirection_delete_redirect', 'description' => 'Delete a URL redirect by ID. Requires the Redirection plugin.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ] ], 'required' => [ 'id' ] ] ];
+
+        // ── CACHE STATUS ────────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_get_cache_status', 'description' => 'Detect which page-caching and object-caching plugins are active on this site.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+
+        // ── USERS EXPORT ────────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'wp_export_users_csv', 'description' => 'Export all WordPress users (ID, username, email, registered date, roles) as CSV text.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'role' => [ 'type' => 'string', 'description' => 'Limit to a single role slug.' ] ] ] ];
+
+        // ── SITE HEALTH (FULL DIAGNOSTICS) ─────────────────────────────────
+        $tools[] = [ 'name' => 'wp_get_site_health_tests', 'description' => 'Run the full WordPress Site Health diagnostic tests (the same ones shown under Tools → Site Health) and return a summary with counts of critical, recommended, and passed checks.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+
+        // ── BACKUP & MIGRATION (UPDRAFTPLUS) ───────────────────────────────
+        $tools[] = [ 'name' => 'backup_list_backups', 'description' => 'List UpdraftPlus backup sets with their date and included components. Requires UpdraftPlus.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'backup_run_backup',   'description' => 'Trigger a new UpdraftPlus backup. Requires UpdraftPlus.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'include' => [ 'type' => 'array', 'items' => [ 'type' => 'string' ], 'description' => 'Components to back up: db, plugins, themes, uploads, others. Default: all.' ] ] ] ];
+        $tools[] = [ 'name' => 'backup_get_status',   'description' => 'Check whether an UpdraftPlus backup job is currently running and when the last backup completed. Requires UpdraftPlus.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+
+        // ── EMAIL / CRM (FLUENTCRM) ─────────────────────────────────────────
+        $tools[] = [ 'name' => 'fluentcrm_get_contacts',  'description' => 'List FluentCRM contacts. Requires FluentCRM.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'fluentcrm_add_contact',   'description' => 'Create or update a FluentCRM contact by email. Requires FluentCRM.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'email' => [ 'type' => 'string' ], 'first_name' => [ 'type' => 'string' ], 'last_name' => [ 'type' => 'string' ], 'status' => [ 'type' => 'string', 'description' => 'e.g. subscribed, pending, unsubscribed. Default subscribed.' ] ], 'required' => [ 'email' ] ] ];
+        $tools[] = [ 'name' => 'fluentcrm_get_campaigns', 'description' => 'List FluentCRM email campaigns. Requires FluentCRM.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+
+        // ── NINJA FORMS ─────────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'ninjaforms_get_forms',   'description' => 'List all Ninja Forms forms. Requires Ninja Forms.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+        $tools[] = [ 'name' => 'ninjaforms_get_entries', 'description' => 'Get submissions for a Ninja Forms form. Requires Ninja Forms.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'form_id' => [ 'type' => 'integer' ], 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ], 'required' => [ 'form_id' ] ] ];
+
+        // ── WOOCOMMERCE: SUBSCRIPTIONS + BOOKINGS ───────────────────────────
+        $tools[] = [ 'name' => 'wc_get_subscriptions',    'description' => 'List WooCommerce Subscriptions with billing period and next payment date. Requires WooCommerce Subscriptions.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'status' => [ 'type' => 'string', 'description' => 'e.g. active, on-hold, cancelled. Default: any.' ], 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'wc_cancel_subscription',  'description' => 'Cancel a WooCommerce subscription by ID. Requires WooCommerce Subscriptions.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ] ], 'required' => [ 'id' ] ] ];
+        $tools[] = [ 'name' => 'wc_get_bookings',          'description' => 'List WooCommerce Bookings with their product, status, and time slot. Requires WooCommerce Bookings.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+
+        // ── BUDDYPRESS ────────────────────────────────────────────────────
+        $tools[] = [ 'name' => 'bp_get_members',       'description' => 'List BuddyPress community members with their display name and last-active time. Requires BuddyPress.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'bp_get_member_profile', 'description' => 'Get a member\'s BuddyPress extended profile (xProfile) field values. Requires BuddyPress.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'user_id' => [ 'type' => 'integer' ] ], 'required' => [ 'user_id' ] ] ];
+        $tools[] = [ 'name' => 'bp_get_activity',       'description' => 'List recent BuddyPress activity stream items. Requires BuddyPress.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'user_id' => [ 'type' => 'integer', 'description' => 'Limit to one user\'s activity.' ], 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'bp_post_activity',      'description' => 'Post a new BuddyPress activity update, optionally on a user\'s profile. Requires BuddyPress.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'content' => [ 'type' => 'string' ], 'user_id' => [ 'type' => 'integer', 'description' => 'Author of the update. Defaults to the connecting user.' ] ], 'required' => [ 'content' ] ] ];
+        $tools[] = [ 'name' => 'bp_get_groups',         'description' => 'List BuddyPress groups with member counts and privacy status. Requires BuddyPress with the Groups component.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'bp_create_group',       'description' => 'Create a new BuddyPress group. Requires BuddyPress with the Groups component.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'name' => [ 'type' => 'string' ], 'description' => [ 'type' => 'string' ], 'status' => [ 'type' => 'string', 'enum' => [ 'public', 'private', 'hidden' ], 'description' => 'Default public.' ] ], 'required' => [ 'name' ] ] ];
+        $tools[] = [ 'name' => 'bp_get_group_members',  'description' => 'List the members of a BuddyPress group. Requires BuddyPress with the Groups component.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'group_id' => [ 'type' => 'integer' ], 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ], 'required' => [ 'group_id' ] ] ];
+        $tools[] = [ 'name' => 'bp_get_friends',        'description' => 'List a user\'s BuddyPress friend connections. Requires BuddyPress with the Friends component.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'user_id' => [ 'type' => 'integer' ] ], 'required' => [ 'user_id' ] ] ];
+
+        // ── THE EVENTS CALENDAR ───────────────────────────────────────────
+        $tools[] = [ 'name' => 'tec_get_events',      'description' => 'List events from The Events Calendar with date, venue, and organizer. Requires The Events Calendar.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'upcoming_only' => [ 'type' => 'boolean', 'description' => 'Default true.' ], 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'tec_get_event',       'description' => 'Get full details of a single event: dates, venue, organizer, cost. Requires The Events Calendar.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ] ], 'required' => [ 'id' ] ] ];
+        $tools[] = [ 'name' => 'tec_create_event',    'description' => 'Create a new event. Requires The Events Calendar.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'title' => [ 'type' => 'string' ], 'content' => [ 'type' => 'string' ], 'start_date' => [ 'type' => 'string', 'description' => 'ISO 8601 datetime, e.g. 2025-12-31T09:00:00.' ], 'end_date' => [ 'type' => 'string', 'description' => 'ISO 8601 datetime.' ], 'venue_id' => [ 'type' => 'integer' ], 'organizer_id' => [ 'type' => 'integer' ] ], 'required' => [ 'title', 'start_date', 'end_date' ] ] ];
+        $tools[] = [ 'name' => 'tec_update_event',    'description' => 'Update an existing event\'s title, content, or dates. Requires The Events Calendar.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'title' => [ 'type' => 'string' ], 'content' => [ 'type' => 'string' ], 'start_date' => [ 'type' => 'string' ], 'end_date' => [ 'type' => 'string' ] ], 'required' => [ 'id' ] ] ];
+        $tools[] = [ 'name' => 'tec_delete_event',    'description' => 'Delete or trash an event. Requires The Events Calendar.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'id' => [ 'type' => 'integer' ], 'force' => [ 'type' => 'boolean' ] ], 'required' => [ 'id' ] ] ];
+        $tools[] = [ 'name' => 'tec_get_venues',      'description' => 'List venues registered in The Events Calendar. Requires The Events Calendar.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'tec_create_venue',    'description' => 'Create a new venue. Requires The Events Calendar.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'name' => [ 'type' => 'string' ], 'address' => [ 'type' => 'string' ], 'city' => [ 'type' => 'string' ], 'country' => [ 'type' => 'string' ] ], 'required' => [ 'name' ] ] ];
+        $tools[] = [ 'name' => 'tec_get_organizers',  'description' => 'List organizers registered in The Events Calendar. Requires The Events Calendar.', 'inputSchema' => [ 'type' => 'object', 'properties' => [ 'per_page' => [ 'type' => 'integer', 'description' => 'Default 20, max 100.' ] ] ] ];
+        $tools[] = [ 'name' => 'tec_get_categories',  'description' => 'List event categories. Requires The Events Calendar.', 'inputSchema' => [ 'type' => 'object', 'properties' => [] ] ];
+
         return apply_filters( 'bcs_mcp_tools', $tools );
+    }
+
+    /**
+     * Strips out addon-gated tools whose required plugin isn't active, so a
+     * connected AI client's tools/list only ever advertises what will actually
+     * work on this site — matching each tool's own "Requires X" description
+     * instead of letting the client discover the gap via a failed tool call.
+     */
+    private function filter_available_tools( $tools ) {
+        $wc_active = class_exists( 'WooCommerce' );
+        $availability = [
+            'wc_get_subscriptions'    => function_exists( 'wcs_get_subscriptions' ),
+            'wc_cancel_subscription'  => function_exists( 'wcs_get_subscription' ),
+            'wc_get_bookings'         => post_type_exists( 'wc_booking' ),
+
+            'wp_get_acf_fields'       => function_exists( 'get_fields' ),
+            'wp_update_acf_field'     => function_exists( 'update_field' ),
+            'wp_get_acf_field_groups' => function_exists( 'acf_get_field_groups' ),
+
+            'elementor_list_templates'    => post_type_exists( 'elementor_library' ),
+            'elementor_clone_page'        => post_type_exists( 'elementor_library' ),
+            'elementor_get_page_outline'  => post_type_exists( 'elementor_library' ),
+            'elementor_bulk_replace_text' => post_type_exists( 'elementor_library' ),
+            'elementor_swap_image'        => post_type_exists( 'elementor_library' ),
+            'elementor_import_template'   => post_type_exists( 'elementor_library' ),
+
+            'gf_get_forms'  => class_exists( 'GFAPI' ),
+            'gf_get_entries' => class_exists( 'GFAPI' ),
+
+            'cf7_get_forms' => class_exists( 'WPCF7_ContactForm' ),
+            'cf7_get_form'  => class_exists( 'WPCF7_ContactForm' ),
+
+            'wpforms_get_forms'   => function_exists( 'wpforms' ),
+            'wpforms_get_entries' => function_exists( 'wpforms' ),
+
+            'ninjaforms_get_forms'   => function_exists( 'Ninja_Forms' ),
+            'ninjaforms_get_entries' => function_exists( 'Ninja_Forms' ),
+
+            'memberpress_get_memberships' => class_exists( 'MeprProduct' ),
+            'memberpress_get_members'     => class_exists( 'MeprUser' ),
+            'memberpress_get_member'      => class_exists( 'MeprUser' ),
+
+            'learndash_get_courses'         => post_type_exists( 'sfwd-courses' ),
+            'learndash_get_course_progress' => function_exists( 'learndash_course_progress' ),
+            'learndash_enroll_user'         => function_exists( 'ld_update_course_access' ),
+
+            'edd_get_products'    => class_exists( 'Easy_Digital_Downloads' ),
+            'edd_get_orders'      => function_exists( 'edd_get_orders' ),
+            'edd_get_order'       => function_exists( 'edd_get_order' ),
+            'edd_get_customers'   => function_exists( 'edd_get_customers' ),
+            'edd_get_store_stats' => class_exists( '\EDD\Stats' ) || function_exists( 'edd_get_total_earnings' ),
+
+            'bricks_get_page_data' => defined( 'BRICKS_VERSION' ),
+            'bricks_clone_page'    => defined( 'BRICKS_VERSION' ),
+
+            'divi_get_page_data' => defined( 'ET_BUILDER_VERSION' ),
+            'divi_clone_page'    => defined( 'ET_BUILDER_VERSION' ),
+
+            'redirection_get_redirects'   => defined( 'REDIRECTION_VERSION' ),
+            'redirection_create_redirect' => defined( 'REDIRECTION_VERSION' ),
+            'redirection_delete_redirect' => defined( 'REDIRECTION_VERSION' ),
+
+            'backup_list_backups' => class_exists( 'UpdraftPlus' ),
+            'backup_run_backup'   => class_exists( 'UpdraftPlus' ),
+            'backup_get_status'   => class_exists( 'UpdraftPlus' ),
+
+            'fluentcrm_get_contacts'  => function_exists( 'FluentCrmApi' ),
+            'fluentcrm_add_contact'   => function_exists( 'FluentCrmApi' ),
+            'fluentcrm_get_campaigns' => function_exists( 'FluentCrmApi' ),
+
+            'bp_get_members'       => class_exists( 'BuddyPress' ),
+            'bp_get_member_profile' => class_exists( 'BuddyPress' ) && function_exists( 'bp_is_active' ) && bp_is_active( 'xprofile' ),
+            'bp_get_activity'      => class_exists( 'BuddyPress' ),
+            'bp_post_activity'     => class_exists( 'BuddyPress' ),
+            'bp_get_groups'        => class_exists( 'BuddyPress' ) && function_exists( 'groups_get_groups' ),
+            'bp_create_group'      => class_exists( 'BuddyPress' ) && function_exists( 'groups_create_group' ),
+            'bp_get_group_members' => class_exists( 'BuddyPress' ) && function_exists( 'groups_get_group_members' ),
+            'bp_get_friends'       => class_exists( 'BuddyPress' ) && function_exists( 'friends_get_friend_user_ids' ),
+
+            'tec_get_events'      => class_exists( 'Tribe__Events__Main' ),
+            'tec_get_event'       => class_exists( 'Tribe__Events__Main' ),
+            'tec_create_event'    => class_exists( 'Tribe__Events__Main' ),
+            'tec_update_event'    => class_exists( 'Tribe__Events__Main' ),
+            'tec_delete_event'    => class_exists( 'Tribe__Events__Main' ),
+            'tec_get_venues'      => class_exists( 'Tribe__Events__Main' ),
+            'tec_create_venue'    => class_exists( 'Tribe__Events__Main' ),
+            'tec_get_organizers'  => class_exists( 'Tribe__Events__Main' ),
+            'tec_get_categories'  => class_exists( 'Tribe__Events__Main' ),
+        ];
+
+        foreach ( [
+            'wc_get_products', 'wc_create_product', 'wc_update_product', 'wc_delete_product', 'wc_get_orders',
+            'wc_update_order_status', 'wc_refund_order', 'wc_get_customers', 'wc_get_coupons', 'wc_create_coupon',
+            'wc_get_inventory', 'wc_update_stock', 'wc_get_product_categories', 'wc_get_store_stats',
+            'wc_get_shipping_zones', 'wc_get_payment_gateways', 'wc_get_tax_rates', 'wc_get_order',
+            'wc_get_order_notes', 'wc_add_order_note', 'wc_get_coupon', 'wc_update_coupon', 'wc_delete_coupon',
+            'wc_get_product_variations', 'wc_get_variation', 'wc_create_variation', 'wc_update_variation',
+            'wc_delete_variation', 'wc_batch_update_variations', 'wc_get_product_attributes',
+            'wc_create_product_attribute', 'wc_get_attribute_terms', 'wc_set_product_attributes',
+            'wc_delete_product_attribute',
+        ] as $wc_tool_name ) {
+            $availability[ $wc_tool_name ] = $wc_active;
+        }
+
+        return array_values( array_filter( $tools, function ( $tool ) use ( $availability ) {
+            return ! array_key_exists( $tool['name'], $availability ) || $availability[ $tool['name'] ];
+        } ) );
     }
 
     /* ── Tool Execution ────────────────────────────────────────────────── */
@@ -1055,7 +1285,11 @@ class Server {
                     $comment_args['status'] = $status;
                 }
                 $comments = get_comments( $comment_args );
-                return array_map( function( $c ) { return [ 'id' => $c->comment_ID, 'post_id' => $c->comment_post_ID, 'author' => $c->comment_author, 'content' => $c->comment_content, 'date' => $c->comment_date, 'status' => $c->comment_approved ]; }, $comments );
+                $wgc_status_map = [ '0' => 'pending', '1' => 'approved', 'spam' => 'spam', 'trash' => 'trash' ];
+                return array_map( function( $c ) use ( $wgc_status_map ) {
+                    $status = $wgc_status_map[ (string) $c->comment_approved ] ?? $c->comment_approved;
+                    return [ 'id' => $c->comment_ID, 'post_id' => $c->comment_post_ID, 'author' => $c->comment_author, 'content' => $c->comment_content, 'date' => $c->comment_date, 'status' => $status ];
+                }, $comments );
 
             case 'wp_create_comment':
                 if ( ! current_user_can( 'read' ) ) throw new \Exception( 'Permission denied.' );
@@ -1075,6 +1309,19 @@ class Server {
                 $result = wp_delete_comment( $cid, ! empty( $args['force'] ) );
                 if ( ! $result ) throw new \Exception( 'Failed to delete comment.' );
                 return [ 'message' => 'Comment deleted.' ];
+
+            case 'wp_bulk_delete_comments':
+                $bdc_ids = array_map( 'intval', $args['comment_ids'] ?? [] );
+                if ( empty( $bdc_ids ) ) throw new \Exception( 'comment_ids must be a non-empty array.' );
+                $bdc_results = [];
+                foreach ( $bdc_ids as $bdc_id ) {
+                    if ( ! current_user_can( 'edit_comment', $bdc_id ) ) {
+                        $bdc_results[] = [ 'comment_id' => $bdc_id, 'deleted' => false, 'error' => 'Permission denied.' ];
+                        continue;
+                    }
+                    $bdc_results[] = [ 'comment_id' => $bdc_id, 'deleted' => (bool) wp_delete_comment( $bdc_id, ! empty( $args['force'] ) ) ];
+                }
+                return [ 'results' => $bdc_results, 'deleted' => count( array_filter( $bdc_results, fn( $r ) => $r['deleted'] ) ) ];
 
             case 'wp_get_pending_comments':
                 if ( ! current_user_can( 'moderate_comments' ) ) throw new \Exception( 'Permission denied.' );
@@ -1251,6 +1498,20 @@ class Server {
                     'uploads_dir'     => wp_upload_dir()['basedir'],
                 ];
 
+            case 'wp_get_multisite_info':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                if ( ! is_multisite() ) {
+                    return [ 'is_multisite' => false ];
+                }
+                $ms_sites = get_sites( [ 'number' => 100 ] );
+                return [
+                    'is_multisite' => true,
+                    'site_count'   => count( $ms_sites ),
+                    'sites'        => array_map( function ( $s ) {
+                        return [ 'blog_id' => (int) $s->blog_id, 'domain' => $s->domain, 'path' => $s->path, 'url' => get_site_url( $s->blog_id ) ];
+                    }, $ms_sites ),
+                ];
+
             // ==================== OPTIONS ====================
             case 'wp_get_option':
                 if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
@@ -1276,6 +1537,27 @@ class Server {
                 $items = wp_get_nav_menu_items( intval( $args['menu_id'] ) );
                 if ( ! $items ) return [];
                 return array_map( function( $i ) { return [ 'id' => $i->ID, 'title' => $i->title, 'url' => $i->url, 'parent' => $i->menu_item_parent, 'order' => $i->menu_order ]; }, $items );
+
+            case 'wp_duplicate_menu':
+                if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
+                $dm_src_id = intval( $args['menu_id'] );
+                $dm_src    = wp_get_nav_menu_object( $dm_src_id );
+                if ( ! $dm_src ) throw new \Exception( 'Menu not found.' );
+                $dm_name   = sanitize_text_field( $args['new_name'] ?? $dm_src->name . ' (Copy)' );
+                $dm_new_id = wp_create_nav_menu( $dm_name );
+                if ( is_wp_error( $dm_new_id ) ) throw new \Exception( esc_html( $dm_new_id->get_error_message() ) );
+                foreach ( (array) wp_get_nav_menu_items( $dm_src_id ) as $dm_item ) {
+                    wp_update_nav_menu_item( $dm_new_id, 0, [
+                        'menu-item-title'     => $dm_item->title,
+                        'menu-item-url'       => $dm_item->url,
+                        'menu-item-status'    => 'publish',
+                        'menu-item-type'      => $dm_item->type,
+                        'menu-item-object'    => $dm_item->object,
+                        'menu-item-object-id' => $dm_item->object_id,
+                        'menu-item-position'  => $dm_item->menu_order,
+                    ] );
+                }
+                return [ 'id' => $dm_new_id, 'name' => $dm_name, 'message' => 'Menu duplicated.' ];
 
             case 'wp_create_menu_item':
                 if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
@@ -1365,7 +1647,10 @@ class Server {
             case 'wp_get_theme_mods':
                 if ( ! current_user_can( 'edit_theme_options' ) ) throw new \Exception( 'Permission denied.' );
                 $mods = get_theme_mods();
-                return is_array( $mods ) ? $mods : [];
+                if ( ! is_array( $mods ) ) return [];
+                // Some themes/customizer partials leave stray non-string-keyed entries
+                // (e.g. "0" => false) in the theme_mods option; filter those out.
+                return array_filter( $mods, function ( $k ) { return is_string( $k ) && $k !== ''; }, ARRAY_FILTER_USE_KEY );
 
             case 'wp_get_custom_css':
                 if ( ! current_user_can( 'read' ) ) throw new \Exception( 'Permission denied.' );
@@ -1379,13 +1664,10 @@ class Server {
                 if ( ! get_post( $post_id ) ) throw new \Exception( 'Post not found.' );
                 if ( ! current_user_can( 'read_post', $post_id ) ) throw new \Exception( 'Permission denied.' );
                 $plugin = $this->detect_seo_plugin();
-                if ( 'yoast' === $plugin ) {
-                    return [ 'plugin' => 'yoast', 'post_id' => $post_id, 'title' => (string) get_post_meta( $post_id, '_yoast_wpseo_title', true ), 'description' => (string) get_post_meta( $post_id, '_yoast_wpseo_metadesc', true ), 'focus_keyword' => (string) get_post_meta( $post_id, '_yoast_wpseo_focuskw', true ), 'noindex' => get_post_meta( $post_id, '_yoast_wpseo_meta-robots-noindex', true ) === '1' ];
+                if ( 'none' === $plugin ) {
+                    return [ 'plugin' => 'none', 'post_id' => $post_id, 'note' => 'No supported SEO plugin detected (Yoast SEO, Rank Math, AIOSEO, SEOPress, Slim SEO, or The SEO Framework).' ];
                 }
-                if ( 'rankmath' === $plugin ) {
-                    return [ 'plugin' => 'rankmath', 'post_id' => $post_id, 'title' => (string) get_post_meta( $post_id, 'rank_math_title', true ), 'description' => (string) get_post_meta( $post_id, 'rank_math_description', true ), 'focus_keyword' => (string) get_post_meta( $post_id, 'rank_math_focus_keyword', true ) ];
-                }
-                return [ 'plugin' => 'none', 'post_id' => $post_id, 'note' => 'No SEO plugin (Yoast SEO or Rank Math) detected.' ];
+                return array_merge( [ 'plugin' => $plugin, 'post_id' => $post_id ], $this->get_seo_meta_for_post( $post_id, $plugin ) );
 
             case 'wp_update_seo_meta':
                 $post_id = intval( $args['post_id'] ?? 0 );
@@ -1393,9 +1675,34 @@ class Server {
                 if ( ! current_user_can( 'edit_post', $post_id ) ) throw new \Exception( 'Permission denied.' );
                 $plugin = $this->detect_seo_plugin();
                 if ( 'none' === $plugin ) throw new \Exception( 'No SEO plugin active.' );
-                $field_map = 'yoast' === $plugin
-                    ? [ 'title' => '_yoast_wpseo_title', 'description' => '_yoast_wpseo_metadesc', 'focus_keyword' => '_yoast_wpseo_focuskw', 'og_title' => '_yoast_wpseo_opengraph-title', 'og_description' => '_yoast_wpseo_opengraph-description' ]
-                    : [ 'title' => 'rank_math_title', 'description' => 'rank_math_description', 'focus_keyword' => 'rank_math_focus_keyword' ];
+
+                if ( 'aioseo' === $plugin ) {
+                    $usm_fields = [];
+                    if ( array_key_exists( 'title', $args ) )       $usm_fields['title']       = sanitize_text_field( (string) $args['title'] );
+                    if ( array_key_exists( 'description', $args ) ) $usm_fields['description'] = sanitize_text_field( (string) $args['description'] );
+                    if ( array_key_exists( 'focus_keyword', $args ) ) {
+                        $usm_fields['keyphrases'] = wp_json_encode( [ 'focus' => [ 'keyphrase' => sanitize_text_field( (string) $args['focus_keyword'] ) ] ] );
+                    }
+                    if ( $usm_fields ) { $this->upsert_aioseo_post_row( $post_id, $usm_fields ); }
+                    return [ 'plugin' => 'aioseo', 'post_id' => $post_id, 'updated' => array_keys( $usm_fields ) ];
+                }
+
+                if ( 'slimseo' === $plugin ) {
+                    $usm_ss = get_post_meta( $post_id, 'slim_seo', true );
+                    $usm_ss = is_array( $usm_ss ) ? $usm_ss : [];
+                    $usm_updated = [];
+                    if ( array_key_exists( 'title', $args ) )       { $usm_ss['title']       = sanitize_text_field( (string) $args['title'] );       $usm_updated[] = 'title'; }
+                    if ( array_key_exists( 'description', $args ) ) { $usm_ss['description'] = sanitize_text_field( (string) $args['description'] ); $usm_updated[] = 'description'; }
+                    update_post_meta( $post_id, 'slim_seo', $usm_ss );
+                    return [ 'plugin' => 'slimseo', 'post_id' => $post_id, 'updated' => $usm_updated ];
+                }
+
+                $field_map = [
+                    'yoast'        => [ 'title' => '_yoast_wpseo_title', 'description' => '_yoast_wpseo_metadesc', 'focus_keyword' => '_yoast_wpseo_focuskw', 'og_title' => '_yoast_wpseo_opengraph-title', 'og_description' => '_yoast_wpseo_opengraph-description' ],
+                    'rankmath'     => [ 'title' => 'rank_math_title', 'description' => 'rank_math_description', 'focus_keyword' => 'rank_math_focus_keyword' ],
+                    'seopress'     => [ 'title' => '_seopress_titles_title', 'description' => '_seopress_titles_desc', 'focus_keyword' => '_seopress_analysis_target_kw' ],
+                    'seoframework' => [ 'title' => '_genesis_title', 'description' => '_genesis_description' ],
+                ][ $plugin ] ?? [];
                 $updated = [];
                 foreach ( $field_map as $arg_key => $meta_key ) {
                     if ( array_key_exists( $arg_key, $args ) ) { $v = sanitize_text_field( (string) $args[ $arg_key ] ); update_post_meta( $post_id, $meta_key, $v ); $updated[ $arg_key ] = $v; }
@@ -1432,13 +1739,14 @@ class Server {
                 if ( ! get_user_by( 'ID', $uid ) ) throw new \Exception( 'User not found.' );
                 if ( ! current_user_can( 'edit_user', $uid ) ) throw new \Exception( 'Permission denied.' );
                 if ( ! empty( $args['key'] ) ) {
-                    $key = sanitize_text_field( $args['key'] );
-                    return [ 'user_id' => $uid, 'key' => $key, 'value' => get_user_meta( $uid, $key, true ) ];
+                    $key   = sanitize_text_field( $args['key'] );
+                    $value = $this->is_sensitive_key( $key ) ? '[REDACTED]' : get_user_meta( $uid, $key, true );
+                    return [ 'user_id' => $uid, 'key' => $key, 'value' => $value ];
                 }
                 $raw = get_user_meta( $uid );
                 $out = [];
                 foreach ( $raw as $mk => $mv ) { $out[ $mk ] = count( $mv ) === 1 ? $mv[0] : $mv; }
-                return [ 'user_id' => $uid, 'meta' => $out ];
+                return [ 'user_id' => $uid, 'meta' => $this->redact_sensitive_keys( $out ) ];
 
             case 'wp_update_user_meta':
                 $uid = intval( $args['user_id'] );
@@ -1628,7 +1936,8 @@ class Server {
                     }
                     return $out;
                 };
-                return [ 'block_count' => count( $pb_raw ), 'blocks' => $pb_simplify( $pb_raw ) ];
+                $pb_blocks = $pb_simplify( $pb_raw );
+                return [ 'block_count' => count( $pb_blocks ), 'blocks' => $pb_blocks ];
 
             case 'wp_get_block_patterns':
                 if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
@@ -1744,7 +2053,7 @@ class Server {
                 $wc_coupons = get_posts( [ 'post_type' => 'shop_coupon', 'numberposts' => min( intval( $args['per_page'] ?? 20 ), 100 ), 'post_status' => 'publish' ] );
                 return array_map( function( $c ) {
                     $wc_c = new \WC_Coupon( $c->ID );
-                    return [ 'id' => $c->ID, 'code' => $c->post_title, 'discount_type' => $wc_c->get_discount_type(), 'amount' => $wc_c->get_amount(), 'expiry_date' => $wc_c->get_date_expires() ? $wc_c->get_date_expires()->date( 'Y-m-d' ) : '', 'usage_count' => $wc_c->get_usage_count(), 'usage_limit' => $wc_c->get_usage_limit() ];
+                    return [ 'id' => $c->ID, 'code' => $c->post_title, 'discount_type' => $wc_c->get_discount_type(), 'amount' => $wc_c->get_amount(), 'expiry_date' => $wc_c->get_date_expires() ? $wc_c->get_date_expires()->date( 'Y-m-d' ) : null, 'usage_count' => $wc_c->get_usage_count(), 'usage_limit' => $wc_c->get_usage_limit() ];
                 }, $wc_coupons );
 
             case 'wc_create_coupon':
@@ -1946,7 +2255,8 @@ class Server {
                     $wcr_vattrs = [];
                     foreach ( $args['attributes'] as $wcr_a ) {
                         if ( ! empty( $wcr_a['name'] ) ) {
-                            $wcr_vattrs[ 'attribute_' . sanitize_title( $wcr_a['name'] ) ] = sanitize_text_field( $wcr_a['option'] ?? '' );
+                            [ $wcr_key, $wcr_val ] = $this->resolve_variation_attribute_value( $wcr_prod, $wcr_a['name'], $wcr_a['option'] ?? '' );
+                            $wcr_vattrs[ $wcr_key ] = $wcr_val;
                         }
                     }
                     $wcr_v->set_attributes( $wcr_vattrs );
@@ -1967,10 +2277,13 @@ class Server {
                 if ( isset( $args['stock_quantity'] ) ) $wuv_v->set_stock_quantity( intval( $args['stock_quantity'] ) );
                 if ( isset( $args['status'] ) )          $wuv_v->set_status( sanitize_key( $args['status'] ) );
                 if ( ! empty( $args['attributes'] ) && is_array( $args['attributes'] ) ) {
+                    $wuv_parent = wc_get_product( $wuv_v->get_parent_id() );
+                    if ( ! $wuv_parent ) throw new \Exception( 'Parent product for variation ' . $wuv_vid . ' not found.' );
                     $wuv_attrs = [];
                     foreach ( $args['attributes'] as $wuv_a ) {
                         if ( ! empty( $wuv_a['name'] ) ) {
-                            $wuv_attrs[ 'attribute_' . sanitize_title( $wuv_a['name'] ) ] = sanitize_text_field( $wuv_a['option'] ?? '' );
+                            [ $wuv_key, $wuv_val ] = $this->resolve_variation_attribute_value( $wuv_parent, $wuv_a['name'], $wuv_a['option'] ?? '' );
+                            $wuv_attrs[ $wuv_key ] = $wuv_val;
                         }
                     }
                     $wuv_v->set_attributes( $wuv_attrs );
@@ -2043,6 +2356,16 @@ class Server {
                 ] );
                 if ( is_wp_error( $wca_id ) ) throw new \Exception( $wca_id->get_error_message() );
                 return [ 'attribute_id' => $wca_id, 'name' => $wca_name, 'slug' => $wca_slug, 'taxonomy' => 'pa_' . $wca_slug ];
+
+            case 'wc_delete_product_attribute':
+                if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
+                if ( ! current_user_can( 'manage_woocommerce' ) ) throw new \Exception( 'Permission denied.' );
+                $wda_id   = intval( $args['attribute_id'] );
+                $wda_attr = wc_get_attribute( $wda_id );
+                if ( ! $wda_attr ) throw new \Exception( "Attribute {$wda_id} not found." );
+                $wda_ok = wc_delete_attribute( $wda_id );
+                if ( ! $wda_ok ) throw new \Exception( "Failed to delete attribute {$wda_id}." );
+                return [ 'deleted' => true, 'attribute_id' => $wda_id ];
 
             case 'wc_get_attribute_terms':
                 if ( ! class_exists( 'WooCommerce' ) ) throw new \Exception( 'WooCommerce is not active.' );
@@ -2370,7 +2693,7 @@ class Server {
                 if ( ! current_user_can( 'deactivate_plugins' ) ) throw new \Exception( 'Permission denied.' );
                 $dp_plugin = sanitize_text_field( $args['plugin'] ?? '' );
                 if ( ! $dp_plugin ) throw new \Exception( 'plugin is required.' );
-                if ( strpos( $dp_plugin, 'bcs-mcp-manager' ) !== false ) throw new \Exception( 'Cannot deactivate the AI Connector plugin via MCP.' );
+                if ( strpos( $dp_plugin, 'bcs-mcp-manager' ) !== false ) throw new \Exception( 'Cannot deactivate the ByteCoreStack - MCP Connector for AI Tools plugin via MCP.' );
                 if ( ! function_exists( 'deactivate_plugins' ) ) require_once ABSPATH . 'wp-admin/includes/plugin.php';
                 if ( ! is_plugin_active( $dp_plugin ) ) return [ 'message' => 'Plugin is already inactive.', 'plugin' => $dp_plugin ];
                 deactivate_plugins( $dp_plugin );
@@ -2852,6 +3175,822 @@ class Server {
                 }
                 return [ 'rates' => $wgtr_list, 'total' => count( $wgtr_list ) ];
 
+            // ==================== SEO EXTENDED (YOAST / RANK MATH / AIOSEO / SEOPRESS / SLIM SEO / THE SEO FRAMEWORK) ====================
+            case 'seo_bulk_get_meta':
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $sbgm_plugin = $this->detect_seo_plugin();
+                if ( 'none' === $sbgm_plugin ) throw new \Exception( 'No supported SEO plugin detected.' );
+                $sbgm_type  = sanitize_text_field( $args['post_type'] ?? 'post' );
+                $sbgm_pp    = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $sbgm_posts = get_posts( [ 'post_type' => $sbgm_type, 'posts_per_page' => $sbgm_pp, 'post_status' => 'any' ] );
+                $sbgm_out   = [];
+                foreach ( $sbgm_posts as $sbgm_p ) {
+                    $sbgm_meta = $this->get_seo_meta_for_post( $sbgm_p->ID, $sbgm_plugin );
+                    $sbgm_out[] = [
+                        'post_id'         => $sbgm_p->ID,
+                        'title'           => $sbgm_p->post_title,
+                        'seo_title'       => $sbgm_meta['title'],
+                        'seo_description' => $sbgm_meta['description'],
+                        'focus_keyword'   => $sbgm_meta['focus_keyword'],
+                        'noindex'         => $sbgm_meta['noindex'],
+                    ];
+                }
+                return [ 'plugin' => $sbgm_plugin, 'posts' => $sbgm_out, 'total' => count( $sbgm_out ) ];
+
+            case 'seo_get_site_settings':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                if ( defined( 'WPSEO_VERSION' ) ) {
+                    $sgs_opts = get_option( 'wpseo_titles', [] );
+                    return [
+                        'plugin'               => 'Yoast SEO',
+                        'separator'            => $sgs_opts['separator'] ?? '-',
+                        'homepage_title'       => $sgs_opts['title-home-wpseo'] ?? '',
+                        'homepage_description' => $sgs_opts['metadesc-home-wpseo'] ?? '',
+                    ];
+                }
+                if ( class_exists( 'RankMath' ) ) {
+                    $sgs_titles = get_option( 'rank-math-options-titles', [] );
+                    return [
+                        'plugin'               => 'Rank Math',
+                        'separator'            => $sgs_titles['title_separator'] ?? '-',
+                        'homepage_title'       => $sgs_titles['homepage_title'] ?? '',
+                        'homepage_description' => $sgs_titles['homepage_description'] ?? '',
+                    ];
+                }
+                if ( defined( 'AIOSEO_VERSION' ) || function_exists( 'aioseo' ) ) {
+                    $sgs_aio = json_decode( (string) get_option( 'aioseo_options', '' ), true );
+                    $sgs_global = $sgs_aio['searchAppearance']['global'] ?? [];
+                    return [
+                        'plugin'               => 'All in One SEO',
+                        'separator'            => $sgs_global['separator'] ?? '-',
+                        'homepage_title'       => $sgs_global['siteTitle'] ?? '',
+                        'homepage_description' => $sgs_global['metaDescription'] ?? '',
+                    ];
+                }
+                if ( defined( 'SEOPRESS_VERSION' ) || function_exists( 'seopress_init' ) ) {
+                    $sgs_sp = get_option( 'seopress_titles_option', [] );
+                    return [
+                        'plugin'               => 'SEOPress',
+                        'separator'            => $sgs_sp['seopress_titles_sep'] ?? '-',
+                        'homepage_title'       => $sgs_sp['seopress_titles_home_site_title'] ?? '',
+                        'homepage_description' => $sgs_sp['seopress_titles_home_site_desc'] ?? '',
+                    ];
+                }
+                if ( defined( 'SLIM_SEO_VERSION' ) || class_exists( 'SlimSEO\\Plugin' ) ) {
+                    $sgs_slim = get_option( 'slim_seo', [] );
+                    return [
+                        'plugin'               => 'Slim SEO',
+                        'separator'            => $sgs_slim['separator'] ?? '-',
+                        'homepage_title'       => $sgs_slim['home_title'] ?? '',
+                        'homepage_description' => $sgs_slim['home_description'] ?? '',
+                    ];
+                }
+                if ( function_exists( 'the_seo_framework' ) || defined( 'THE_SEO_FRAMEWORK_VERSION' ) ) {
+                    $sgs_tsf = get_option( 'autodescription-site-settings', [] );
+                    return [
+                        'plugin'               => 'The SEO Framework',
+                        'separator'            => $sgs_tsf['title_separator'] ?? '-',
+                        'homepage_title'       => $sgs_tsf['homepage_title'] ?? '',
+                        'homepage_description' => $sgs_tsf['homepage_description'] ?? '',
+                    ];
+                }
+                throw new \Exception( 'No supported SEO plugin is active (Yoast SEO, Rank Math, AIOSEO, SEOPress, Slim SEO, or The SEO Framework).' );
+
+            // ==================== CONTACT FORM 7 ====================
+            case 'cf7_get_forms':
+                if ( ! class_exists( 'WPCF7_ContactForm' ) ) throw new \Exception( 'Contact Form 7 is not active.' );
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $cf7_forms = \WPCF7_ContactForm::find();
+                return array_map( function ( $f ) {
+                    return [ 'id' => $f->id(), 'title' => $f->title(), 'shortcode' => '[contact-form-7 id="' . $f->id() . '" title="' . $f->title() . '"]' ];
+                }, $cf7_forms );
+
+            case 'cf7_get_form':
+                if ( ! class_exists( 'WPCF7_ContactForm' ) ) throw new \Exception( 'Contact Form 7 is not active.' );
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $cf7_id   = intval( $args['form_id'] );
+                $cf7_form = \WPCF7_ContactForm::get_instance( $cf7_id );
+                if ( ! $cf7_form ) throw new \Exception( 'Form not found.' );
+                return [
+                    'id'    => $cf7_form->id(),
+                    'title' => $cf7_form->title(),
+                    'form'  => $cf7_form->prop( 'form' ),
+                    'mail'  => $cf7_form->prop( 'mail' ),
+                ];
+
+            // ==================== WPFORMS ====================
+            case 'wpforms_get_forms':
+                if ( ! function_exists( 'wpforms' ) ) throw new \Exception( 'WPForms is not active.' );
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $wpf_forms = get_posts( [ 'post_type' => 'wpforms', 'posts_per_page' => -1, 'post_status' => 'publish' ] );
+                return array_map( function ( $f ) {
+                    return [ 'id' => $f->ID, 'title' => $f->post_title, 'date_created' => $f->post_date ];
+                }, $wpf_forms );
+
+            case 'wpforms_get_entries':
+                if ( ! function_exists( 'wpforms' ) ) throw new \Exception( 'WPForms is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                global $wpdb;
+                $wpf_table = $wpdb->prefix . 'wpforms_entries';
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+                if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpf_table ) ) !== $wpf_table ) {
+                    throw new \Exception( 'WPForms entry storage is not available (requires WPForms Pro or entries enabled).' );
+                }
+                $wpf_fid = intval( $args['form_id'] );
+                $wpf_pp  = min( intval( $args['per_page'] ?? 20 ), 100 );
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+                $wpf_rows = $wpdb->get_results( $wpdb->prepare( 'SELECT entry_id, fields, date, status FROM %i WHERE form_id = %d ORDER BY date DESC LIMIT %d', $wpf_table, $wpf_fid, $wpf_pp ), ARRAY_A );
+                return array_map( function ( $r ) {
+                    return [ 'entry_id' => intval( $r['entry_id'] ), 'date' => $r['date'], 'status' => $r['status'], 'fields' => json_decode( $r['fields'], true ) ];
+                }, $wpf_rows ?: [] );
+
+            // ==================== MEMBERPRESS ====================
+            case 'memberpress_get_memberships':
+                if ( ! class_exists( 'MeprProduct' ) ) throw new \Exception( 'MemberPress is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $mp_products = get_posts( [ 'post_type' => 'memberpressproduct', 'posts_per_page' => -1, 'post_status' => 'publish' ] );
+                return array_map( function ( $p ) {
+                    $mp_prod = new \MeprProduct( $p->ID );
+                    return [ 'id' => $p->ID, 'title' => $p->post_title, 'price' => $mp_prod->price, 'period_type' => $mp_prod->period_type ];
+                }, $mp_products );
+
+            case 'memberpress_get_members':
+                if ( ! class_exists( 'MeprUser' ) ) throw new \Exception( 'MemberPress is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                global $wpdb;
+                $mp_pp    = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $mp_table = $wpdb->prefix . 'mepr_transactions';
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+                $mp_rows = $wpdb->get_results( $wpdb->prepare(
+                    "SELECT DISTINCT u.ID, u.user_login, u.user_email
+                     FROM %i u
+                     INNER JOIN %i t ON t.user_id = u.ID
+                     WHERE t.status IN ('complete','confirmed')
+                     ORDER BY u.ID DESC LIMIT %d",
+                    $wpdb->users,
+                    $mp_table,
+                    $mp_pp
+                ), ARRAY_A );
+                return array_map( function ( $r ) {
+                    return [ 'user_id' => intval( $r['ID'] ), 'username' => $r['user_login'], 'email' => $r['user_email'] ];
+                }, $mp_rows ?: [] );
+
+            case 'memberpress_get_member':
+                if ( ! class_exists( 'MeprUser' ) ) throw new \Exception( 'MemberPress is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $mp_uid    = intval( $args['user_id'] );
+                $mp_wpuser = get_userdata( $mp_uid );
+                if ( ! $mp_wpuser ) throw new \Exception( 'User not found.' );
+                $mp_mepr_user = new \MeprUser( $mp_uid );
+                $mp_subs      = method_exists( $mp_mepr_user, 'active_product_subscriptions' ) ? $mp_mepr_user->active_product_subscriptions( 'ids' ) : [];
+                global $wpdb;
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+                $mp_txns = $wpdb->get_results( $wpdb->prepare( 'SELECT id, product_id, amount, status, created_at FROM %i WHERE user_id = %d ORDER BY created_at DESC LIMIT 20', $wpdb->prefix . 'mepr_transactions', $mp_uid ), ARRAY_A );
+                return [
+                    'user_id'               => $mp_uid,
+                    'username'              => $mp_wpuser->user_login,
+                    'email'                 => $mp_wpuser->user_email,
+                    'active_membership_ids' => $mp_subs,
+                    'transactions'          => $mp_txns ?: [],
+                ];
+
+            // ==================== LEARNDASH ====================
+            case 'learndash_get_courses':
+                if ( ! post_type_exists( 'sfwd-courses' ) ) throw new \Exception( 'LearnDash is not active.' );
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $ld_pp      = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $ld_courses = get_posts( [ 'post_type' => 'sfwd-courses', 'posts_per_page' => $ld_pp, 'post_status' => 'publish' ] );
+                return array_map( function ( $c ) {
+                    return [ 'id' => $c->ID, 'title' => $c->post_title, 'permalink' => get_permalink( $c->ID ) ];
+                }, $ld_courses );
+
+            case 'learndash_get_course_progress':
+                if ( ! function_exists( 'learndash_course_progress' ) ) throw new \Exception( 'LearnDash is not active.' );
+                $ld_cid = intval( $args['course_id'] );
+                $ld_uid = intval( $args['user_id'] );
+                if ( ! current_user_can( 'edit_users' ) && get_current_user_id() !== $ld_uid ) throw new \Exception( 'Permission denied.' );
+                if ( ! get_post( $ld_cid ) ) throw new \Exception( 'Course not found.' );
+                if ( ! get_userdata( $ld_uid ) ) throw new \Exception( 'User not found.' );
+                $ld_progress = learndash_course_progress( [ 'user_id' => $ld_uid, 'course_id' => $ld_cid, 'array' => true ] );
+                return [ 'course_id' => $ld_cid, 'user_id' => $ld_uid, 'progress' => $ld_progress ];
+
+            case 'learndash_enroll_user':
+                if ( ! function_exists( 'ld_update_course_access' ) ) throw new \Exception( 'LearnDash is not active.' );
+                if ( ! current_user_can( 'edit_users' ) ) throw new \Exception( 'Permission denied.' );
+                $ld_ecid = intval( $args['course_id'] );
+                $ld_euid = intval( $args['user_id'] );
+                if ( ! get_post( $ld_ecid ) ) throw new \Exception( 'Course not found.' );
+                if ( ! get_userdata( $ld_euid ) ) throw new \Exception( 'User not found.' );
+                $ld_remove = isset( $args['enroll'] ) && ! $args['enroll'];
+                ld_update_course_access( $ld_euid, $ld_ecid, $ld_remove );
+                return [ 'course_id' => $ld_ecid, 'user_id' => $ld_euid, 'enrolled' => ! $ld_remove, 'message' => $ld_remove ? 'User access removed.' : 'User enrolled.' ];
+
+            // ==================== EASY DIGITAL DOWNLOADS ====================
+            case 'edd_get_products':
+                if ( ! class_exists( 'Easy_Digital_Downloads' ) ) throw new \Exception( 'Easy Digital Downloads is not active.' );
+                if ( ! current_user_can( 'edit_products' ) && ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $edd_pp        = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $edd_downloads = get_posts( [ 'post_type' => 'download', 'posts_per_page' => $edd_pp, 'post_status' => 'publish' ] );
+                return array_map( function ( $d ) {
+                    return [ 'id' => $d->ID, 'title' => $d->post_title, 'price' => function_exists( 'edd_get_download_price' ) ? edd_get_download_price( $d->ID ) : null ];
+                }, $edd_downloads );
+
+            case 'edd_get_orders':
+                if ( ! function_exists( 'edd_get_orders' ) ) throw new \Exception( 'Easy Digital Downloads is not active.' );
+                if ( ! current_user_can( 'manage_shop_orders' ) && ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $edd_o_args = [ 'number' => min( intval( $args['per_page'] ?? 20 ), 100 ) ];
+                if ( ! empty( $args['status'] ) ) { $edd_o_args['status'] = sanitize_text_field( $args['status'] ); }
+                $edd_orders = edd_get_orders( $edd_o_args );
+                return array_map( function ( $o ) {
+                    return [ 'id' => $o->id, 'status' => $o->status, 'total' => $o->total, 'email' => $o->email, 'date_created' => $o->date_created ];
+                }, $edd_orders );
+
+            case 'edd_get_order':
+                if ( ! function_exists( 'edd_get_order' ) ) throw new \Exception( 'Easy Digital Downloads is not active.' );
+                if ( ! current_user_can( 'manage_shop_orders' ) && ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $edd_oid   = intval( $args['order_id'] );
+                $edd_order = edd_get_order( $edd_oid );
+                if ( ! $edd_order ) throw new \Exception( 'Order not found.' );
+                $edd_items = function_exists( 'edd_get_order_items' ) ? edd_get_order_items( [ 'order_id' => $edd_oid ] ) : [];
+                return [
+                    'id'           => $edd_order->id,
+                    'status'       => $edd_order->status,
+                    'total'        => $edd_order->total,
+                    'email'        => $edd_order->email,
+                    'date_created' => $edd_order->date_created,
+                    'items'        => array_map( function ( $i ) {
+                        return [ 'product_id' => $i->product_id, 'product_name' => $i->product_name, 'quantity' => $i->quantity, 'amount' => $i->amount ];
+                    }, $edd_items ),
+                ];
+
+            case 'edd_get_customers':
+                if ( ! function_exists( 'edd_get_customers' ) ) throw new \Exception( 'Easy Digital Downloads is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $edd_customers = edd_get_customers( [ 'number' => min( intval( $args['per_page'] ?? 20 ), 100 ) ] );
+                return array_map( function ( $c ) {
+                    return [ 'id' => $c->id, 'name' => $c->name, 'email' => $c->email, 'purchase_count' => $c->purchase_count, 'purchase_value' => $c->purchase_value ];
+                }, $edd_customers );
+
+            case 'edd_get_store_stats':
+                if ( ! class_exists( '\EDD\Stats' ) && ! function_exists( 'edd_get_total_earnings' ) ) throw new \Exception( 'Easy Digital Downloads is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                if ( class_exists( '\EDD\Stats' ) ) {
+                    $edd_stats = new \EDD\Stats();
+                    return [
+                        'total_earnings' => $edd_stats->get_order_earnings(),
+                        'total_sales'    => $edd_stats->get_order_count(),
+                        'today_earnings' => $edd_stats->get_order_earnings( [ 'range' => 'today' ] ),
+                        'today_sales'    => $edd_stats->get_order_count( [ 'range' => 'today' ] ),
+                    ];
+                }
+                return [ 'total_earnings' => edd_get_total_earnings(), 'total_sales' => function_exists( 'edd_get_total_sales' ) ? edd_get_total_sales() : null ];
+
+            // ==================== BRICKS BUILDER ====================
+            case 'bricks_get_page_data':
+                if ( ! defined( 'BRICKS_VERSION' ) ) throw new \Exception( 'Bricks is not active.' );
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $bx_pid = intval( $args['post_id'] );
+                if ( ! get_post( $bx_pid ) ) throw new \Exception( 'Post not found.' );
+                $bx_content = get_post_meta( $bx_pid, '_bricks_page_content_2', true );
+                return [ 'post_id' => $bx_pid, 'elements' => $bx_content ?: [] ];
+
+            case 'bricks_clone_page':
+                if ( ! defined( 'BRICKS_VERSION' ) ) throw new \Exception( 'Bricks is not active.' );
+                if ( ! current_user_can( 'publish_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $bxc_pid = intval( $args['post_id'] );
+                $bxc_src = get_post( $bxc_pid );
+                if ( ! $bxc_src ) throw new \Exception( 'Post not found.' );
+                $bxc_new_id = wp_insert_post( [
+                    'post_title'   => sanitize_text_field( $args['new_title'] ?? $bxc_src->post_title . ' (Copy)' ),
+                    'post_type'    => $bxc_src->post_type,
+                    'post_status'  => 'draft',
+                    'post_content' => $bxc_src->post_content,
+                ], true );
+                if ( is_wp_error( $bxc_new_id ) ) throw new \Exception( esc_html( $bxc_new_id->get_error_message() ) );
+                foreach ( [ '_bricks_page_content_2', '_bricks_page_header_content', '_bricks_page_footer_content', '_bricks_page_settings' ] as $bxc_key ) {
+                    $bxc_val = get_post_meta( $bxc_pid, $bxc_key, true );
+                    if ( '' !== $bxc_val ) { update_post_meta( $bxc_new_id, $bxc_key, $bxc_val ); }
+                }
+                return [ 'new_post_id' => $bxc_new_id, 'message' => 'Page cloned with Bricks content.' ];
+
+            // ==================== DIVI ====================
+            case 'divi_get_page_data':
+                if ( ! defined( 'ET_BUILDER_VERSION' ) ) throw new \Exception( 'Divi Builder is not active.' );
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $dv_pid  = intval( $args['post_id'] );
+                $dv_post = get_post( $dv_pid );
+                if ( ! $dv_post ) throw new \Exception( 'Post not found.' );
+                return [
+                    'post_id'   => $dv_pid,
+                    'uses_divi' => 'on' === get_post_meta( $dv_pid, '_et_pb_use_builder', true ),
+                    'content'   => $dv_post->post_content,
+                ];
+
+            case 'divi_clone_page':
+                if ( ! defined( 'ET_BUILDER_VERSION' ) ) throw new \Exception( 'Divi Builder is not active.' );
+                if ( ! current_user_can( 'publish_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $dvc_pid = intval( $args['post_id'] );
+                $dvc_src = get_post( $dvc_pid );
+                if ( ! $dvc_src ) throw new \Exception( 'Post not found.' );
+                $dvc_new_id = wp_insert_post( [
+                    'post_title'   => sanitize_text_field( $args['new_title'] ?? $dvc_src->post_title . ' (Copy)' ),
+                    'post_type'    => $dvc_src->post_type,
+                    'post_status'  => 'draft',
+                    'post_content' => $dvc_src->post_content,
+                ], true );
+                if ( is_wp_error( $dvc_new_id ) ) throw new \Exception( esc_html( $dvc_new_id->get_error_message() ) );
+                foreach ( [ '_et_pb_use_builder', '_et_pb_page_layout', '_et_pb_built_for_post_type' ] as $dvc_key ) {
+                    $dvc_val = get_post_meta( $dvc_pid, $dvc_key, true );
+                    if ( '' !== $dvc_val ) { update_post_meta( $dvc_new_id, $dvc_key, $dvc_val ); }
+                }
+                return [ 'new_post_id' => $dvc_new_id, 'message' => 'Page cloned with Divi content.' ];
+
+            // ==================== REDIRECTION ====================
+            case 'redirection_get_redirects':
+                if ( ! defined( 'REDIRECTION_VERSION' ) ) throw new \Exception( 'Redirection plugin is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                global $wpdb;
+                $rd_pp    = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $rd_table = $wpdb->prefix . 'redirection_items';
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+                $rd_rows = $wpdb->get_results( $wpdb->prepare( 'SELECT id, url, action_data, action_code, status, last_count FROM %i ORDER BY id DESC LIMIT %d', $rd_table, $rd_pp ), ARRAY_A );
+                return array_map( function ( $r ) {
+                    return [ 'id' => intval( $r['id'] ), 'source' => $r['url'], 'target' => $r['action_data'], 'status_code' => intval( $r['action_code'] ), 'enabled' => 'enabled' === $r['status'], 'hits' => intval( $r['last_count'] ) ];
+                }, $rd_rows ?: [] );
+
+            case 'redirection_create_redirect':
+                if ( ! defined( 'REDIRECTION_VERSION' ) ) throw new \Exception( 'Redirection plugin is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                global $wpdb;
+                $rdc_source = sanitize_text_field( $args['source_url'] );
+                $rdc_target = sanitize_text_field( $args['target_url'] );
+                $rdc_code   = in_array( intval( $args['status_code'] ?? 301 ), [ 301, 302 ], true ) ? intval( $args['status_code'] ?? 301 ) : 301;
+                $rd_table   = $wpdb->prefix . 'redirection_items';
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+                $wpdb->insert( $rd_table, [
+                    'url'         => $rdc_source,
+                    'match_url'   => $rdc_source,
+                    'match_type'  => 'url',
+                    'action_type' => 'url',
+                    'action_code' => $rdc_code,
+                    'action_data' => $rdc_target,
+                    'group_id'    => 1,
+                    'status'      => 'enabled',
+                    'position'    => 0,
+                    'created'     => current_time( 'mysql' ),
+                ], [ '%s', '%s', '%s', '%s', '%d', '%s', '%d', '%s', '%d', '%s' ] );
+                if ( ! $wpdb->insert_id ) throw new \Exception( 'Failed to create redirect.' );
+                return [ 'id' => (int) $wpdb->insert_id, 'message' => 'Redirect created.' ];
+
+            case 'redirection_delete_redirect':
+                if ( ! defined( 'REDIRECTION_VERSION' ) ) throw new \Exception( 'Redirection plugin is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                global $wpdb;
+                $rdd_id   = intval( $args['id'] );
+                $rd_table = $wpdb->prefix . 'redirection_items';
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+                $rdd_deleted = $wpdb->delete( $rd_table, [ 'id' => $rdd_id ], [ '%d' ] );
+                if ( ! $rdd_deleted ) throw new \Exception( 'Redirect not found.' );
+                return [ 'id' => $rdd_id, 'message' => 'Redirect deleted.' ];
+
+            // ==================== CACHE STATUS ====================
+            case 'wp_get_cache_status':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $cs_page_cache = [];
+                if ( function_exists( 'rocket_clean_domain' ) ) { $cs_page_cache[] = 'WP Rocket'; }
+                if ( function_exists( 'w3tc_flush_all' ) ) { $cs_page_cache[] = 'W3 Total Cache'; }
+                if ( function_exists( 'wp_cache_clear_cache' ) ) { $cs_page_cache[] = 'WP Super Cache'; }
+                if ( class_exists( 'LiteSpeed\Purge' ) ) { $cs_page_cache[] = 'LiteSpeed Cache'; } // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
+                if ( defined( 'AUTOPTIMIZE_PLUGIN_VERSION' ) ) { $cs_page_cache[] = 'Autoptimize'; }
+                return [
+                    'page_cache_plugins'      => $cs_page_cache,
+                    'has_page_cache'          => ! empty( $cs_page_cache ),
+                    'persistent_object_cache' => wp_using_ext_object_cache(),
+                ];
+
+            // ==================== USERS EXPORT ====================
+            case 'wp_export_users_csv':
+                if ( ! current_user_can( 'list_users' ) ) throw new \Exception( 'Permission denied.' );
+                $ueu_args = [ 'fields' => [ 'ID', 'user_login', 'user_email', 'user_registered' ] ];
+                if ( ! empty( $args['role'] ) ) { $ueu_args['role'] = sanitize_text_field( $args['role'] ); }
+                $ueu_users = get_users( $ueu_args );
+                $ueu_csv_field = function ( $value ) {
+                    $value = (string) $value;
+                    // Neutralize spreadsheet formula injection (=, +, -, @, tab, CR) and escape embedded quotes.
+                    if ( preg_match( '/^[=+\-@\t\r]/', $value ) ) { $value = "'" . $value; }
+                    return str_replace( '"', '""', $value );
+                };
+                $ueu_lines = [ 'ID,Username,Email,Registered,Roles' ];
+                foreach ( $ueu_users as $ueu_u ) {
+                    $ueu_full  = get_userdata( $ueu_u->ID );
+                    $ueu_roles = $ueu_full ? implode( '|', $ueu_full->roles ) : '';
+                    $ueu_lines[] = sprintf(
+                        '%d,"%s","%s",%s,"%s"',
+                        $ueu_u->ID,
+                        $ueu_csv_field( $ueu_u->user_login ),
+                        $ueu_csv_field( $ueu_u->user_email ),
+                        $ueu_u->user_registered,
+                        $ueu_csv_field( $ueu_roles )
+                    );
+                }
+                return [ 'csv' => implode( "\n", $ueu_lines ), 'total' => count( $ueu_users ) ];
+
+            // ==================== SITE HEALTH (FULL DIAGNOSTICS) ====================
+            case 'wp_get_site_health_tests':
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                if ( ! class_exists( 'WP_Site_Health' ) ) {
+                    require_once ABSPATH . 'wp-admin/includes/class-wp-site-health.php';
+                }
+                $shx_health  = \WP_Site_Health::get_instance();
+                $shx_tests   = \WP_Site_Health::get_tests();
+                $shx_results = [ 'good' => 0, 'recommended' => 0, 'critical' => 0 ];
+                $shx_details = [];
+                // Skip "direct" tests that make their own outbound/loopback HTTP requests
+                // (rest_availability, http_requests, and — defensively, in case a WP version
+                // or plugin moves them out of the "async" group — loopback_requests,
+                // background_updates, dotorg_communication, https_status,
+                // authorization_header) — running these synchronously inside an in-flight
+                // REST request can hang until the connector times out.
+                $shx_skip = [ 'rest_availability', 'http_requests', 'loopback_requests', 'background_updates', 'dotorg_communication', 'https_status', 'authorization_header' ];
+                // Belt-and-braces: even a test we didn't anticipate that makes an HTTP
+                // call should fail fast rather than hang the whole request.
+                $shx_clamp_timeout = static function () { return 3; };
+                add_filter( 'http_request_timeout', $shx_clamp_timeout, 999 );
+                try {
+                foreach ( ( $shx_tests['direct'] ?? [] ) as $shx_key => $shx_test ) {
+                    if ( in_array( $shx_key, $shx_skip, true ) ) continue;
+                    $shx_label  = is_array( $shx_test ) ? ( $shx_test['label'] ?? '' ) : '';
+                    $shx_cb     = $shx_test['test'] ?? null;
+                    if ( in_array( $shx_cb, $shx_skip, true ) ) continue;
+                    $shx_result = null;
+                    try {
+                        if ( is_string( $shx_cb ) && method_exists( $shx_health, 'get_test_' . $shx_cb ) ) {
+                            $shx_result = call_user_func( [ $shx_health, 'get_test_' . $shx_cb ] );
+                        } elseif ( is_callable( $shx_cb ) ) {
+                            $shx_result = call_user_func( $shx_cb );
+                        }
+                    } catch ( \Throwable $shx_e ) {
+                        continue; // Skip a single misbehaving test rather than failing the whole diagnostic.
+                    }
+                    if ( ! is_array( $shx_result ) ) continue;
+                    $shx_status = $shx_result['status'] ?? 'recommended';
+                    if ( isset( $shx_results[ $shx_status ] ) ) { $shx_results[ $shx_status ]++; }
+                    $shx_details[] = [ 'label' => $shx_result['label'] ?? $shx_label, 'status' => $shx_status ];
+                }
+                } finally {
+                    remove_filter( 'http_request_timeout', $shx_clamp_timeout, 999 );
+                }
+                return [ 'summary' => $shx_results, 'tests' => $shx_details ];
+
+            // ==================== BACKUP & MIGRATION (UPDRAFTPLUS) ====================
+            case 'backup_list_backups':
+                if ( ! class_exists( 'UpdraftPlus' ) ) throw new \Exception( 'UpdraftPlus is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $ud_history = get_option( 'updraft_backup_history', [] );
+                $ud_pp      = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $ud_list    = [];
+                foreach ( (array) $ud_history as $ud_ts => $ud_set ) {
+                    $ud_list[] = [
+                        'timestamp' => intval( $ud_ts ),
+                        'date'      => gmdate( 'Y-m-d H:i:s', intval( $ud_ts ) ),
+                        'includes'  => array_values( array_intersect( [ 'db', 'plugins', 'themes', 'uploads', 'others' ], array_keys( (array) $ud_set ) ) ),
+                        'service'   => is_array( $ud_set ) ? ( $ud_set['service'] ?? '' ) : '',
+                    ];
+                }
+                usort( $ud_list, fn( $a, $b ) => $b['timestamp'] <=> $a['timestamp'] );
+                return array_slice( $ud_list, 0, $ud_pp );
+
+            case 'backup_run_backup':
+                if ( ! class_exists( 'UpdraftPlus' ) ) throw new \Exception( 'UpdraftPlus is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $ud_types = ! empty( $args['include'] ) && is_array( $args['include'] )
+                    ? array_map( 'sanitize_key', $args['include'] )
+                    : [ 'db', 'plugins', 'themes', 'uploads' ];
+                do_action( 'updraft_backupnow_backup', $ud_types ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- third-party UpdraftPlus hook, not ours to prefix.
+                return [ 'message' => 'Backup started.', 'include' => $ud_types ];
+
+            case 'backup_get_status':
+                if ( ! class_exists( 'UpdraftPlus' ) ) throw new \Exception( 'UpdraftPlus is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $ud_history = get_option( 'updraft_backup_history', [] );
+                $ud_last_ts = ! empty( $ud_history ) ? max( array_keys( (array) $ud_history ) ) : 0;
+                return [
+                    'running'     => (bool) get_site_transient( 'updraft_semaphore_1' ),
+                    'last_backup' => $ud_last_ts ? gmdate( 'Y-m-d H:i:s', intval( $ud_last_ts ) ) : null,
+                ];
+
+            // ==================== EMAIL / CRM (FLUENTCRM) ====================
+            case 'fluentcrm_get_contacts':
+                if ( ! function_exists( 'FluentCrmApi' ) ) throw new \Exception( 'FluentCRM is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $fc_pp       = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $fc_contacts = \FluentCrm\App\Models\Subscriber::orderBy( 'id', 'desc' )->limit( $fc_pp )->get();
+                return array_map( function ( $c ) {
+                    return [ 'id' => $c->id, 'email' => $c->email, 'first_name' => $c->first_name, 'last_name' => $c->last_name, 'status' => $c->status ];
+                }, $fc_contacts->all() );
+
+            case 'fluentcrm_add_contact':
+                if ( ! function_exists( 'FluentCrmApi' ) ) throw new \Exception( 'FluentCRM is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                if ( empty( $args['email'] ) || ! is_email( $args['email'] ) ) throw new \Exception( 'A valid email is required.' );
+                $fc_contact = FluentCrmApi( 'contacts' )->createOrUpdate( [
+                    'email'      => sanitize_email( $args['email'] ),
+                    'first_name' => sanitize_text_field( $args['first_name'] ?? '' ),
+                    'last_name'  => sanitize_text_field( $args['last_name'] ?? '' ),
+                    'status'     => sanitize_text_field( $args['status'] ?? 'subscribed' ),
+                ] );
+                return [ 'id' => $fc_contact->id, 'message' => 'Contact created or updated.' ];
+
+            case 'fluentcrm_get_campaigns':
+                if ( ! function_exists( 'FluentCrmApi' ) ) throw new \Exception( 'FluentCRM is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $fc_pp2        = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $fc_campaigns  = \FluentCrm\App\Models\Campaign::orderBy( 'id', 'desc' )->limit( $fc_pp2 )->get();
+                return array_map( function ( $c ) {
+                    return [ 'id' => $c->id, 'title' => $c->title, 'status' => $c->status, 'email_subject' => $c->email_subject ];
+                }, $fc_campaigns->all() );
+
+            // ==================== NINJA FORMS ====================
+            case 'ninjaforms_get_forms':
+                if ( ! function_exists( 'Ninja_Forms' ) ) throw new \Exception( 'Ninja Forms is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $nf_forms = Ninja_Forms()->form()->get_forms();
+                return array_map( function ( $f ) {
+                    return [ 'id' => $f->get_id(), 'title' => $f->get_setting( 'title' ) ];
+                }, $nf_forms );
+
+            case 'ninjaforms_get_entries':
+                if ( ! function_exists( 'Ninja_Forms' ) ) throw new \Exception( 'Ninja Forms is not active.' );
+                if ( ! current_user_can( 'manage_options' ) ) throw new \Exception( 'Permission denied.' );
+                $nf_fid  = intval( $args['form_id'] );
+                $nf_pp   = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $nf_subs = Ninja_Forms()->form( $nf_fid )->get_subs( [ 'limit' => $nf_pp, 'order' => 'DESC' ] );
+                return array_map( function ( $s ) {
+                    return [ 'id' => $s->get_id(), 'date' => $s->get_sub_date(), 'fields' => $s->get_field_values() ];
+                }, $nf_subs );
+
+            // ==================== WOOCOMMERCE: SUBSCRIPTIONS + BOOKINGS ====================
+            case 'wc_get_subscriptions':
+                if ( ! function_exists( 'wcs_get_subscriptions' ) ) throw new \Exception( 'WooCommerce Subscriptions is not active.' );
+                if ( ! current_user_can( 'edit_shop_orders' ) ) throw new \Exception( 'Permission denied.' );
+                $wcs_pp   = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $wcs_subs = wcs_get_subscriptions( [
+                    'subscriptions_per_page' => $wcs_pp,
+                    'subscription_status'    => sanitize_text_field( $args['status'] ?? 'any' ),
+                ] );
+                return array_map( function ( $s ) {
+                    return [
+                        'id'               => $s->get_id(),
+                        'status'           => $s->get_status(),
+                        'total'            => $s->get_total(),
+                        'billing_period'   => $s->get_billing_period(),
+                        'billing_interval' => $s->get_billing_interval(),
+                        'next_payment'     => $s->get_date( 'next_payment' ),
+                    ];
+                }, $wcs_subs );
+
+            case 'wc_cancel_subscription':
+                if ( ! function_exists( 'wcs_get_subscription' ) ) throw new \Exception( 'WooCommerce Subscriptions is not active.' );
+                if ( ! current_user_can( 'edit_shop_orders' ) ) throw new \Exception( 'Permission denied.' );
+                $wcs_sub = wcs_get_subscription( intval( $args['id'] ) );
+                if ( ! $wcs_sub ) throw new \Exception( 'Subscription not found.' );
+                $wcs_sub->update_status( 'cancelled' );
+                return [ 'id' => $wcs_sub->get_id(), 'message' => 'Subscription cancelled.' ];
+
+            case 'wc_get_bookings':
+                if ( ! post_type_exists( 'wc_booking' ) ) throw new \Exception( 'WooCommerce Bookings is not active.' );
+                if ( ! current_user_can( 'edit_shop_orders' ) ) throw new \Exception( 'Permission denied.' );
+                $wcb_pp       = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $wcb_bookings = get_posts( [ 'post_type' => 'wc_booking', 'posts_per_page' => $wcb_pp, 'post_status' => 'any' ] );
+                return array_map( function ( $b ) {
+                    return [
+                        'id'         => $b->ID,
+                        'status'     => $b->post_status,
+                        'product_id' => intval( get_post_meta( $b->ID, '_booking_product_id', true ) ),
+                        'start'      => get_post_meta( $b->ID, '_booking_start', true ),
+                        'end'        => get_post_meta( $b->ID, '_booking_end', true ),
+                    ];
+                }, $wcb_bookings );
+
+            // ==================== BUDDYPRESS ====================
+            case 'bp_get_members':
+                if ( ! class_exists( 'BuddyPress' ) ) throw new \Exception( 'BuddyPress is not active.' );
+                if ( ! current_user_can( 'list_users' ) ) throw new \Exception( 'Permission denied.' );
+                $bpm_pp    = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $bpm_query = new \BP_User_Query( [ 'per_page' => $bpm_pp, 'type' => 'active', 'populate_extras' => true ] );
+                return array_map( function ( $u ) {
+                    return [
+                        'id'           => (int) $u->ID,
+                        'username'     => $u->user_login,
+                        'display_name' => function_exists( 'bp_core_get_user_displayname' ) ? bp_core_get_user_displayname( $u->ID ) : $u->display_name,
+                        'last_active'  => function_exists( 'bp_get_user_last_activity' ) ? bp_get_user_last_activity( $u->ID ) : null,
+                    ];
+                }, array_values( $bpm_query->results ) );
+
+            case 'bp_get_member_profile':
+                if ( ! class_exists( 'BuddyPress' ) ) throw new \Exception( 'BuddyPress is not active.' );
+                if ( ! function_exists( 'bp_is_active' ) || ! bp_is_active( 'xprofile' ) ) throw new \Exception( 'BuddyPress Extended Profiles component is not active.' );
+                if ( ! current_user_can( 'list_users' ) ) throw new \Exception( 'Permission denied.' );
+                $bpp_uid = intval( $args['user_id'] );
+                if ( ! get_userdata( $bpp_uid ) ) throw new \Exception( 'User not found.' );
+                $bpp_groups = \BP_XProfile_Group::get( [ 'user_id' => $bpp_uid, 'fetch_fields' => true, 'fetch_field_data' => true ] );
+                $bpp_fields = [];
+                foreach ( $bpp_groups as $bpp_g ) {
+                    foreach ( $bpp_g->fields as $bpp_f ) {
+                        $bpp_fields[] = [ 'field' => $bpp_f->name, 'value' => $bpp_f->data->value ?? '' ];
+                    }
+                }
+                return [ 'user_id' => $bpp_uid, 'fields' => $bpp_fields ];
+
+            case 'bp_get_activity':
+                if ( ! class_exists( 'BuddyPress' ) ) throw new \Exception( 'BuddyPress is not active.' );
+                if ( ! current_user_can( 'read' ) ) throw new \Exception( 'Permission denied.' );
+                $bpa_pp   = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $bpa_args = [ 'per_page' => $bpa_pp ];
+                if ( ! empty( $args['user_id'] ) ) { $bpa_args['user_id'] = intval( $args['user_id'] ); }
+                $bpa_res = bp_activity_get( $bpa_args );
+                return array_map( function ( $a ) {
+                    return [ 'id' => (int) $a->id, 'user_id' => (int) $a->user_id, 'type' => $a->type, 'content' => wp_strip_all_tags( $a->content ), 'date' => $a->date_recorded ];
+                }, $bpa_res['activities'] ?? [] );
+
+            case 'bp_post_activity':
+                if ( ! class_exists( 'BuddyPress' ) ) throw new \Exception( 'BuddyPress is not active.' );
+                if ( ! current_user_can( 'publish_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $bppa_uid = ! empty( $args['user_id'] ) ? intval( $args['user_id'] ) : get_current_user_id();
+                if ( $bppa_uid !== get_current_user_id() && ! current_user_can( 'edit_users' ) ) throw new \Exception( 'Permission denied to post as another user.' );
+                $bppa_id = bp_activity_add( [
+                    'content'  => wp_kses_post( $args['content'] ),
+                    'user_id'  => $bppa_uid,
+                    'component' => 'activity',
+                    'type'     => 'activity_update',
+                ] );
+                if ( ! $bppa_id ) throw new \Exception( 'Failed to post activity.' );
+                return [ 'id' => (int) $bppa_id, 'message' => 'Activity posted.' ];
+
+            case 'bp_get_groups':
+                if ( ! class_exists( 'BuddyPress' ) || ! function_exists( 'groups_get_groups' ) ) throw new \Exception( 'BuddyPress Groups component is not active.' );
+                if ( ! current_user_can( 'read' ) ) throw new \Exception( 'Permission denied.' );
+                $bpg_pp  = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $bpg_res = groups_get_groups( [ 'per_page' => $bpg_pp ] );
+                return array_map( function ( $g ) {
+                    return [ 'id' => (int) $g->id, 'name' => $g->name, 'description' => wp_strip_all_tags( $g->description ), 'status' => $g->status, 'member_count' => (int) $g->total_member_count ];
+                }, $bpg_res['groups'] ?? [] );
+
+            case 'bp_create_group':
+                if ( ! class_exists( 'BuddyPress' ) || ! function_exists( 'groups_create_group' ) ) throw new \Exception( 'BuddyPress Groups component is not active.' );
+                if ( ! current_user_can( 'publish_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $bpcg_id = groups_create_group( [
+                    'name'        => sanitize_text_field( $args['name'] ),
+                    'description' => sanitize_textarea_field( $args['description'] ?? '' ),
+                    'status'      => in_array( $args['status'] ?? 'public', [ 'public', 'private', 'hidden' ], true ) ? $args['status'] : 'public',
+                    'creator_id'  => get_current_user_id(),
+                ] );
+                if ( ! $bpcg_id ) throw new \Exception( 'Failed to create group.' );
+                return [ 'id' => (int) $bpcg_id, 'message' => 'Group created.' ];
+
+            case 'bp_get_group_members':
+                if ( ! class_exists( 'BuddyPress' ) || ! function_exists( 'groups_get_group_members' ) ) throw new \Exception( 'BuddyPress Groups component is not active.' );
+                if ( ! current_user_can( 'read' ) ) throw new \Exception( 'Permission denied.' );
+                $bpgm_pp   = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $bpgm_res  = groups_get_group_members( [ 'group_id' => intval( $args['group_id'] ), 'per_page' => $bpgm_pp ] );
+                return array_map( function ( $m ) {
+                    return [ 'id' => (int) $m->ID, 'username' => $m->user_login, 'display_name' => function_exists( 'bp_core_get_user_displayname' ) ? bp_core_get_user_displayname( $m->ID ) : $m->display_name ];
+                }, $bpgm_res['members'] ?? [] );
+
+            case 'bp_get_friends':
+                if ( ! class_exists( 'BuddyPress' ) || ! function_exists( 'friends_get_friend_user_ids' ) ) throw new \Exception( 'BuddyPress Friends component is not active.' );
+                if ( ! current_user_can( 'list_users' ) ) throw new \Exception( 'Permission denied.' );
+                $bpf_uid = intval( $args['user_id'] );
+                if ( ! get_userdata( $bpf_uid ) ) throw new \Exception( 'User not found.' );
+                $bpf_ids = friends_get_friend_user_ids( $bpf_uid );
+                return array_map( function ( $fid ) {
+                    $fu = get_userdata( $fid );
+                    return [ 'id' => (int) $fid, 'username' => $fu ? $fu->user_login : null, 'display_name' => function_exists( 'bp_core_get_user_displayname' ) ? bp_core_get_user_displayname( $fid ) : ( $fu ? $fu->display_name : null ) ];
+                }, $bpf_ids ?: [] );
+
+            // ==================== THE EVENTS CALENDAR ====================
+            case 'tec_get_events':
+                if ( ! class_exists( 'Tribe__Events__Main' ) ) throw new \Exception( 'The Events Calendar is not active.' );
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $tge_pp   = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $tge_q    = [ 'post_type' => 'tribe_events', 'posts_per_page' => $tge_pp, 'meta_key' => '_EventStartDate', 'orderby' => 'meta_value', 'order' => 'ASC' ]; // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+                if ( ! isset( $args['upcoming_only'] ) || ! empty( $args['upcoming_only'] ) ) {
+                    $tge_q['meta_query'] = [ [ 'key' => '_EventStartDate', 'value' => current_time( 'Y-m-d H:i:s' ), 'compare' => '>=', 'type' => 'DATETIME' ] ]; // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query
+                }
+                $tge_events = get_posts( $tge_q );
+                return array_map( function ( $e ) {
+                    return [
+                        'id'         => $e->ID,
+                        'title'      => $e->post_title,
+                        'start_date' => get_post_meta( $e->ID, '_EventStartDate', true ),
+                        'end_date'   => get_post_meta( $e->ID, '_EventEndDate', true ),
+                        'venue_id'   => intval( get_post_meta( $e->ID, '_EventVenueID', true ) ),
+                    ];
+                }, $tge_events );
+
+            case 'tec_get_event':
+                if ( ! class_exists( 'Tribe__Events__Main' ) ) throw new \Exception( 'The Events Calendar is not active.' );
+                $tgo_post = get_post( intval( $args['id'] ) );
+                if ( ! $tgo_post || 'tribe_events' !== $tgo_post->post_type ) throw new \Exception( 'Event not found.' );
+                if ( ! current_user_can( 'read_post', $tgo_post->ID ) ) throw new \Exception( 'Permission denied.' );
+                $tgo_venue_id = intval( get_post_meta( $tgo_post->ID, '_EventVenueID', true ) );
+                $tgo_org_id   = intval( get_post_meta( $tgo_post->ID, '_EventOrganizerID', true ) );
+                return [
+                    'id'            => $tgo_post->ID,
+                    'title'         => $tgo_post->post_title,
+                    'content'       => $tgo_post->post_content,
+                    'start_date'    => get_post_meta( $tgo_post->ID, '_EventStartDate', true ),
+                    'end_date'      => get_post_meta( $tgo_post->ID, '_EventEndDate', true ),
+                    'all_day'       => (bool) get_post_meta( $tgo_post->ID, '_EventAllDay', true ),
+                    'cost'          => (string) get_post_meta( $tgo_post->ID, '_EventCost', true ),
+                    'venue_id'      => $tgo_venue_id,
+                    'venue_name'    => $tgo_venue_id ? get_the_title( $tgo_venue_id ) : null,
+                    'organizer_id'  => $tgo_org_id,
+                    'organizer_name' => $tgo_org_id ? get_the_title( $tgo_org_id ) : null,
+                    'url'           => get_permalink( $tgo_post ),
+                ];
+
+            case 'tec_create_event':
+                if ( ! class_exists( 'Tribe__Events__Main' ) ) throw new \Exception( 'The Events Calendar is not active.' );
+                if ( ! current_user_can( 'publish_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $tce_id = wp_insert_post( [
+                    'post_type'    => 'tribe_events',
+                    'post_title'   => sanitize_text_field( $args['title'] ),
+                    'post_content' => wp_kses_post( $args['content'] ?? '' ),
+                    'post_status'  => 'publish',
+                ], true );
+                if ( is_wp_error( $tce_id ) ) throw new \Exception( esc_html( $tce_id->get_error_message() ) );
+                update_post_meta( $tce_id, '_EventStartDate', sanitize_text_field( $args['start_date'] ) );
+                update_post_meta( $tce_id, '_EventEndDate', sanitize_text_field( $args['end_date'] ) );
+                if ( ! empty( $args['venue_id'] ) ) { update_post_meta( $tce_id, '_EventVenueID', intval( $args['venue_id'] ) ); }
+                if ( ! empty( $args['organizer_id'] ) ) { update_post_meta( $tce_id, '_EventOrganizerID', intval( $args['organizer_id'] ) ); }
+                return [ 'id' => $tce_id, 'url' => get_permalink( $tce_id ), 'message' => 'Event created.' ];
+
+            case 'tec_update_event':
+                if ( ! class_exists( 'Tribe__Events__Main' ) ) throw new \Exception( 'The Events Calendar is not active.' );
+                $tue_id   = intval( $args['id'] );
+                $tue_post = get_post( $tue_id );
+                if ( ! $tue_post || 'tribe_events' !== $tue_post->post_type ) throw new \Exception( 'Event not found.' );
+                if ( ! current_user_can( 'edit_post', $tue_id ) ) throw new \Exception( 'Permission denied.' );
+                $tue_data = [ 'ID' => $tue_id ];
+                if ( isset( $args['title'] ) )   $tue_data['post_title']   = sanitize_text_field( $args['title'] );
+                if ( isset( $args['content'] ) ) $tue_data['post_content'] = wp_kses_post( $args['content'] );
+                if ( count( $tue_data ) > 1 ) { wp_update_post( $tue_data ); }
+                if ( isset( $args['start_date'] ) ) { update_post_meta( $tue_id, '_EventStartDate', sanitize_text_field( $args['start_date'] ) ); }
+                if ( isset( $args['end_date'] ) )   { update_post_meta( $tue_id, '_EventEndDate', sanitize_text_field( $args['end_date'] ) ); }
+                return [ 'id' => $tue_id, 'message' => 'Event updated.' ];
+
+            case 'tec_delete_event':
+                if ( ! class_exists( 'Tribe__Events__Main' ) ) throw new \Exception( 'The Events Calendar is not active.' );
+                $tde_id   = intval( $args['id'] );
+                $tde_post = get_post( $tde_id );
+                if ( ! $tde_post || 'tribe_events' !== $tde_post->post_type ) throw new \Exception( 'Event not found.' );
+                if ( ! current_user_can( 'delete_post', $tde_id ) ) throw new \Exception( 'Permission denied.' );
+                $tde_result = wp_delete_post( $tde_id, ! empty( $args['force'] ) );
+                if ( ! $tde_result ) throw new \Exception( 'Failed to delete event.' );
+                return [ 'id' => $tde_id, 'message' => ! empty( $args['force'] ) ? 'Event permanently deleted.' : 'Event moved to trash.' ];
+
+            case 'tec_get_venues':
+                if ( ! class_exists( 'Tribe__Events__Main' ) ) throw new \Exception( 'The Events Calendar is not active.' );
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $tgv_pp     = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $tgv_venues = get_posts( [ 'post_type' => 'tribe_venue', 'posts_per_page' => $tgv_pp ] );
+                return array_map( function ( $v ) {
+                    return [
+                        'id'      => $v->ID,
+                        'name'    => $v->post_title,
+                        'address' => get_post_meta( $v->ID, '_VenueAddress', true ),
+                        'city'    => get_post_meta( $v->ID, '_VenueCity', true ),
+                        'country' => get_post_meta( $v->ID, '_VenueCountry', true ),
+                    ];
+                }, $tgv_venues );
+
+            case 'tec_create_venue':
+                if ( ! class_exists( 'Tribe__Events__Main' ) ) throw new \Exception( 'The Events Calendar is not active.' );
+                if ( ! current_user_can( 'publish_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $tcv_id = wp_insert_post( [ 'post_type' => 'tribe_venue', 'post_title' => sanitize_text_field( $args['name'] ), 'post_status' => 'publish' ], true );
+                if ( is_wp_error( $tcv_id ) ) throw new \Exception( esc_html( $tcv_id->get_error_message() ) );
+                if ( ! empty( $args['address'] ) ) { update_post_meta( $tcv_id, '_VenueAddress', sanitize_text_field( $args['address'] ) ); }
+                if ( ! empty( $args['city'] ) )    { update_post_meta( $tcv_id, '_VenueCity', sanitize_text_field( $args['city'] ) ); }
+                if ( ! empty( $args['country'] ) ) { update_post_meta( $tcv_id, '_VenueCountry', sanitize_text_field( $args['country'] ) ); }
+                return [ 'id' => $tcv_id, 'message' => 'Venue created.' ];
+
+            case 'tec_get_organizers':
+                if ( ! class_exists( 'Tribe__Events__Main' ) ) throw new \Exception( 'The Events Calendar is not active.' );
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $tgo_pp         = min( intval( $args['per_page'] ?? 20 ), 100 );
+                $tgo_organizers = get_posts( [ 'post_type' => 'tribe_organizer', 'posts_per_page' => $tgo_pp ] );
+                return array_map( function ( $o ) {
+                    return [ 'id' => $o->ID, 'name' => $o->post_title, 'email' => get_post_meta( $o->ID, '_OrganizerEmail', true ), 'phone' => get_post_meta( $o->ID, '_OrganizerPhone', true ) ];
+                }, $tgo_organizers );
+
+            case 'tec_get_categories':
+                if ( ! class_exists( 'Tribe__Events__Main' ) ) throw new \Exception( 'The Events Calendar is not active.' );
+                if ( ! current_user_can( 'edit_posts' ) ) throw new \Exception( 'Permission denied.' );
+                $tgc_terms = get_terms( [ 'taxonomy' => 'tribe_events_cat', 'hide_empty' => false ] );
+                if ( is_wp_error( $tgc_terms ) ) throw new \Exception( esc_html( $tgc_terms->get_error_message() ) );
+                return array_map( function ( $t ) { return [ 'id' => $t->term_id, 'name' => $t->name, 'slug' => $t->slug, 'count' => $t->count ]; }, $tgc_terms );
+
             default:
                 $callback = apply_filters( 'bcs_mcp_tool_callback_' . sanitize_key( $name ), null );
                 if ( is_callable( $callback ) ) {
@@ -2890,7 +4029,97 @@ class Server {
     private function detect_seo_plugin() {
         if ( defined( 'WPSEO_VERSION' ) || class_exists( 'WPSEO_Options' ) ) return 'yoast';
         if ( defined( 'RANK_MATH_VERSION' ) || class_exists( 'RankMath' ) ) return 'rankmath';
+        if ( defined( 'AIOSEO_VERSION' ) || function_exists( 'aioseo' ) ) return 'aioseo';
+        if ( defined( 'SEOPRESS_VERSION' ) || function_exists( 'seopress_init' ) ) return 'seopress';
+        if ( defined( 'SLIM_SEO_VERSION' ) || class_exists( 'SlimSEO\\Plugin' ) ) return 'slimseo';
+        if ( function_exists( 'the_seo_framework' ) || defined( 'THE_SEO_FRAMEWORK_VERSION' ) ) return 'seoframework';
         return 'none';
+    }
+
+    /**
+     * All-in-One SEO stores post-level SEO data in its own {$wpdb->prefix}aioseo_posts
+     * table (not postmeta) since v4, so it needs a direct query instead of get_post_meta().
+     */
+    private function get_aioseo_post_row( $post_id ) {
+        global $wpdb;
+        $table = $wpdb->prefix . 'aioseo_posts';
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+        return $wpdb->get_row( $wpdb->prepare( 'SELECT title, description, keyphrases, robots_noindex FROM %i WHERE post_id = %d', $table, $post_id ), ARRAY_A );
+    }
+
+    private function upsert_aioseo_post_row( $post_id, $fields ) {
+        global $wpdb;
+        $table = $wpdb->prefix . 'aioseo_posts';
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+        $exists = $wpdb->get_var( $wpdb->prepare( 'SELECT id FROM %i WHERE post_id = %d', $table, $post_id ) );
+        if ( $exists ) {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+            $wpdb->update( $table, $fields, [ 'post_id' => $post_id ] );
+        } else {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+            $wpdb->insert( $table, array_merge( [ 'post_id' => $post_id ], $fields ) );
+        }
+    }
+
+    private function aioseo_focus_keyphrase( $keyphrases_json ) {
+        $decoded = json_decode( (string) $keyphrases_json, true );
+        return $decoded['focus']['keyphrase'] ?? '';
+    }
+
+    /**
+     * Shared by wp_get_seo_meta and seo_bulk_get_meta so both tools read
+     * each supported SEO plugin's storage the same way instead of drifting.
+     */
+    private function get_seo_meta_for_post( $post_id, $plugin ) {
+        switch ( $plugin ) {
+            case 'yoast':
+                return [
+                    'title'         => (string) get_post_meta( $post_id, '_yoast_wpseo_title', true ),
+                    'description'   => (string) get_post_meta( $post_id, '_yoast_wpseo_metadesc', true ),
+                    'focus_keyword' => (string) get_post_meta( $post_id, '_yoast_wpseo_focuskw', true ),
+                    'noindex'       => '1' === get_post_meta( $post_id, '_yoast_wpseo_meta-robots-noindex', true ),
+                ];
+            case 'rankmath':
+                return [
+                    'title'         => (string) get_post_meta( $post_id, 'rank_math_title', true ),
+                    'description'   => (string) get_post_meta( $post_id, 'rank_math_description', true ),
+                    'focus_keyword' => (string) get_post_meta( $post_id, 'rank_math_focus_keyword', true ),
+                    'noindex'       => 'noindex' === get_post_meta( $post_id, 'rank_math_robots', true ),
+                ];
+            case 'aioseo':
+                $gsmp_row = $this->get_aioseo_post_row( $post_id );
+                return [
+                    'title'         => (string) ( $gsmp_row['title'] ?? '' ),
+                    'description'   => (string) ( $gsmp_row['description'] ?? '' ),
+                    'focus_keyword' => $this->aioseo_focus_keyphrase( $gsmp_row['keyphrases'] ?? '' ),
+                    'noindex'       => ! empty( $gsmp_row['robots_noindex'] ),
+                ];
+            case 'seopress':
+                return [
+                    'title'         => (string) get_post_meta( $post_id, '_seopress_titles_title', true ),
+                    'description'   => (string) get_post_meta( $post_id, '_seopress_titles_desc', true ),
+                    'focus_keyword' => (string) get_post_meta( $post_id, '_seopress_analysis_target_kw', true ),
+                    'noindex'       => 'yes' === get_post_meta( $post_id, '_seopress_robots_noindex', true ),
+                ];
+            case 'slimseo':
+                $gsmp_ss = get_post_meta( $post_id, 'slim_seo', true );
+                $gsmp_ss = is_array( $gsmp_ss ) ? $gsmp_ss : [];
+                return [
+                    'title'         => (string) ( $gsmp_ss['title'] ?? '' ),
+                    'description'   => (string) ( $gsmp_ss['description'] ?? '' ),
+                    'focus_keyword' => '',
+                    'noindex'       => ! empty( $gsmp_ss['robots']['noindex'] ),
+                ];
+            case 'seoframework':
+                return [
+                    'title'         => (string) get_post_meta( $post_id, '_genesis_title', true ),
+                    'description'   => (string) get_post_meta( $post_id, '_genesis_description', true ),
+                    'focus_keyword' => '',
+                    'noindex'       => '1' === (string) get_post_meta( $post_id, '_genesis_noindex', true ),
+                ];
+            default:
+                return [ 'title' => '', 'description' => '', 'focus_keyword' => '', 'noindex' => false ];
+        }
     }
 
     private function apply_featured_media( $post_id, $media_id ) {
@@ -2975,6 +4204,108 @@ class Server {
         $result = [];
         foreach ( $rows as $row ) { $result[ $row->option_name ] = $this->redact_sensitive_keys( maybe_unserialize( $row->option_value ) ); }
         return $result;
+    }
+
+    /**
+     * Resolve a {name, option} pair from a wc_create_variation / wc_update_variation
+     * call into the (key, value) WooCommerce actually expects for
+     * WC_Product_Variation::set_attributes(), and make sure the parent variable
+     * product has that attribute + term registered with is_variation = true.
+     *
+     * WooCommerce only recognizes a variation's stored `attribute_{key}` postmeta
+     * if `{key}` exactly matches an attribute the PARENT product has registered
+     * for variations (see wc_get_product_variation_attributes()) — otherwise the
+     * value is silently dropped and reads back as "". Passing a key that already
+     * includes the "attribute_" prefix into set_attributes() double-prefixes the
+     * saved meta key for the same reason, so the key returned here must be the
+     * bare taxonomy slug (e.g. "pa_size") or sanitized custom attribute name
+     * (e.g. "size") — WooCommerce adds the "attribute_" prefix itself on save.
+     *
+     * @return array{0:string,1:string} [ $key, $value ]
+     */
+    private function resolve_variation_attribute_value( \WC_Product $parent, $name, $option ) {
+        $name     = sanitize_text_field( (string) $name );
+        $option   = sanitize_text_field( (string) $option );
+        $taxonomy = 'pa_' . sanitize_title( $name );
+        $is_tax   = taxonomy_exists( $taxonomy );
+
+        $term_id = 0;
+        if ( $is_tax ) {
+            $term = $option !== '' ? ( get_term_by( 'name', $option, $taxonomy ) ?: get_term_by( 'slug', $option, $taxonomy ) ) : false;
+            if ( ! $term && $option !== '' ) {
+                $inserted = wp_insert_term( $option, $taxonomy );
+                if ( ! is_wp_error( $inserted ) ) {
+                    $term = get_term( $inserted['term_id'], $taxonomy );
+                }
+            }
+            $value   = $term ? $term->slug : '';
+            $term_id = $term ? (int) $term->term_id : 0;
+            $key     = $taxonomy;
+        } else {
+            $value = $option;
+            $key   = sanitize_title( $name );
+        }
+
+        $this->ensure_parent_has_variation_attribute( $parent, $is_tax, $taxonomy, $name, $term_id, $option );
+
+        return [ $key, $value ];
+    }
+
+    /**
+     * Make sure $parent's `_product_attributes` includes this attribute, marked
+     * is_variation => true, and (for taxonomy attributes) that the term is in its
+     * options list — otherwise WooCommerce discards the variation's stored value.
+     */
+    private function ensure_parent_has_variation_attribute( \WC_Product $parent, $is_tax, $taxonomy, $name, $term_id, $option ) {
+        $attrs     = $parent->get_attributes();
+        $found_key = null;
+        foreach ( $attrs as $k => $attr ) {
+            if ( $is_tax && $attr->is_taxonomy() && $attr->get_name() === $taxonomy ) { $found_key = $k; break; }
+            if ( ! $is_tax && ! $attr->is_taxonomy() && sanitize_title( $attr->get_name() ) === sanitize_title( $name ) ) { $found_key = $k; break; }
+        }
+
+        $dirty = false;
+        if ( null === $found_key ) {
+            $new_attr = new \WC_Product_Attribute();
+            if ( $is_tax ) {
+                $wc_attr = wc_get_attribute( wc_attribute_taxonomy_id_by_name( $taxonomy ) );
+                $new_attr->set_id( $wc_attr ? $wc_attr->id : 0 );
+                $new_attr->set_name( $taxonomy );
+                $new_attr->set_options( $term_id ? [ $term_id ] : [] );
+            } else {
+                $new_attr->set_id( 0 );
+                $new_attr->set_name( $name );
+                $new_attr->set_options( $option !== '' ? [ $option ] : [] );
+            }
+            $new_attr->set_visible( true );
+            $new_attr->set_variation( true );
+            $attrs[] = $new_attr;
+            $dirty   = true;
+        } else {
+            $attr = $attrs[ $found_key ];
+            if ( ! $attr->get_variation() ) {
+                $attr->set_variation( true );
+                $dirty = true;
+            }
+            $opts = $attr->get_options();
+            if ( $is_tax ) {
+                if ( $term_id && ! in_array( $term_id, array_map( 'intval', $opts ), true ) ) {
+                    $opts[] = $term_id;
+                    $attr->set_options( $opts );
+                    $dirty = true;
+                }
+            } elseif ( $option !== '' && ! in_array( $option, $opts, true ) ) {
+                $opts[] = $option;
+                $attr->set_options( $opts );
+                $dirty = true;
+            }
+            $attrs[ $found_key ] = $attr;
+        }
+
+        if ( $dirty ) {
+            $parent->set_attributes( $attrs );
+            $parent->save();
+        }
     }
 
     private function redact_sensitive_keys( $value ) {

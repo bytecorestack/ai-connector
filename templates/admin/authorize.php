@@ -20,7 +20,7 @@ if ( ! defined( 'ABSPATH' ) ) { exit; }
     <div class="bcsmcp-auth-card">
 
         <div class="bcsmcp-auth-logo">
-            <span class="bcsmcp-auth-logo-text">AI Connector</span>
+            <span class="bcsmcp-auth-logo-text">ByteCoreStack - MCP Connector for AI Tools</span>
         </div>
 
         <?php if ( ! empty( $error ) ) : ?>
@@ -32,9 +32,9 @@ if ( ! defined( 'ABSPATH' ) ) { exit; }
         <h1 class="bcsmcp-auth-title"><?php esc_html_e( 'Authorization Request', 'bcs-mcp-manager' ); ?></h1>
         <p class="bcsmcp-auth-sub">
             <?php
-            /* translators: %s: Name of the OAuth client/application requesting access. */
             // phpcs:disable WordPress.WP.I18n.MissingTranslatorsComment
             printf(
+                /* translators: %s: Name of the OAuth client/application requesting access. */
                 esc_html__( '%s is requesting access to your WordPress site.', 'bcs-mcp-manager' ),
                 '<span class="bcsmcp-auth-client-name">' . esc_html( $client['client_name'] ?? 'Unknown Client' ) . '</span>'
             );

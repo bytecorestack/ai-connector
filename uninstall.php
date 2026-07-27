@@ -28,6 +28,7 @@ delete_option( 'bcs_mcp_settings' );
 delete_option( 'bcs_mcp_db_version' );
 delete_option( 'bcs_mcp_rewrite_version' );
 delete_option( 'bcs_mcp_platforms_defaulted_off' );
+delete_option( 'bcs_mcp_last_test' );
 
 // Delete transients.
 // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching

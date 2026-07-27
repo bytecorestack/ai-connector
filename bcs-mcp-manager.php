@@ -1,9 +1,9 @@
 <?php
 /**
- * Plugin Name: AI Connector – MCP for Claude, ChatGPT, Gemini & More
+ * Plugin Name: ByteCoreStack - MCP Connector for AI Tools
  * Plugin URI:  https://bytecorestack.com/plugins/ai-connector/
- * Description: Free WordPress AI plugin and MCP server — connects Claude, ChatGPT, Gemini, Cursor, Windsurf, and any MCP-compatible AI client to WordPress. Includes 150+ WordPress AI tools, OAuth 2.0 with PKCE, activity logging, and an admin dashboard.
- * Version:     1.0.0
+ * Description: Free WordPress AI plugin and MCP server — connects Claude, ChatGPT, Gemini, Cursor, Windsurf, and any MCP-compatible AI client to WordPress. Includes 215+ WordPress AI tools, OAuth 2.0 with PKCE, activity logging, and an admin dashboard.
+ * Version:     1.1.0
  * Author:      ByteCore Stack
  * Author URI:  https://bytecorestack.com
  * License:     GPL-2.0+
@@ -15,7 +15,7 @@
 
 if ( ! defined( 'ABSPATH' ) ) { exit; }
 
-define( 'BCS_MCP_VERSION',    '1.0.0' );
+define( 'BCS_MCP_VERSION',    '1.1.0' );
 define( 'BCS_MCP_PLUGIN_FILE', __FILE__ );
 define( 'BCS_MCP_PLUGIN_DIR',  plugin_dir_path( __FILE__ ) );
 define( 'BCS_MCP_PLUGIN_URL',  plugin_dir_url( __FILE__ ) );
@@ -76,6 +76,7 @@ add_action( 'plugins_loaded', function () {
 
     if ( is_admin() ) {
         new \BCS_MCP\Admin\Settings_Page();
+        new \BCS_MCP\Admin\Review_Notice();
     }
 } );
 
@@ -163,7 +164,7 @@ add_action( 'wp_dashboard_setup', function () {
     if ( ! current_user_can( 'manage_options' ) ) { return; }
     wp_add_dashboard_widget(
         'bcs_mcp_sparkline',
-        esc_html__( 'AI Connector — Activity (7 days)', 'bcs-mcp-manager' ),
+        esc_html__( 'ByteCoreStack - MCP Connector for AI Tools — Activity (7 days)', 'bcs-mcp-manager' ),
         function () {
             global $wpdb;
             $table = $wpdb->prefix . 'bcs_mcp_logs';

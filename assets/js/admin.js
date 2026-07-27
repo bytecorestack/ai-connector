@@ -1,4 +1,4 @@
-/* ByteCore MCP Manager – Admin JS */
+/* ByteCoreStack - MCP Connector for AI Tools – Admin JS */
 /* global BcsMcp, jQuery */
 (function ($) {
     'use strict';
@@ -8,6 +8,31 @@
     /* ─── Utils ──────────────────────────────────────────────────────── */
     function escHtml(str) {
         return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    /* ─── Truncated pagination: 1 2 3 … 8 9 10 instead of every page ────── */
+    function paginationSequence(current, total) {
+        var delta = 1;
+        var range = [];
+        for (var i = 1; i <= total; i++) {
+            if (i === 1 || i === total || (i >= current - delta && i <= current + delta)) {
+                range.push(i);
+            }
+        }
+        var withDots = [];
+        var last = null;
+        range.forEach(function (i) {
+            if (last !== null) {
+                if (i - last === 2) {
+                    withDots.push(last + 1);
+                } else if (i - last > 2) {
+                    withDots.push('...');
+                }
+            }
+            withDots.push(i);
+            last = i;
+        });
+        return withDots;
     }
 
     function serializeSettings() {
@@ -26,9 +51,18 @@
     }
 
     /* ─── Auto-save on toggle ────────────────────────────────────────── */
+    function setEnableBanner(enabled) {
+        var $banner = $('#bcsmcp-enable-banner');
+        if (!$banner.length) return;
+        $banner.toggleClass('is-on', enabled).toggleClass('is-off', !enabled);
+        $('#bcsmcp-enable-banner-desc').text(enabled ? BcsMcp.strings.enabledDesc : BcsMcp.strings.disabledDesc);
+    }
+
     $(document).on('change', '#bcsmcp-enabled', function () {
         var $toggle = $(this);
+        var isEnabled = $toggle.is(':checked');
         $toggle.prop('disabled', true);
+        setEnableBanner(isEnabled);
         $.post(BcsMcp.ajaxUrl, {
             action:   'bcs_mcp_save_settings',
             nonce:    nonce,
@@ -37,7 +71,8 @@
             showNotice(r.success ? BcsMcp.strings.saved : r.data.message, r.success ? 'success' : 'error');
         }).fail(function () {
             showNotice(BcsMcp.strings.error, 'error');
-            $toggle.prop('checked', !$toggle.prop('checked')); // revert on failure
+            $toggle.prop('checked', !isEnabled); // revert on failure
+            setEnableBanner(!isEnabled);
         }).always(function () {
             $toggle.prop('disabled', false);
         });
@@ -50,6 +85,102 @@
           .done(function (r) {
             showNotice(r.success ? r.data.message : r.data.message, r.success ? 'success' : 'error');
           });
+    });
+
+    /* ─── Test Connection ────────────────────────────────────────────── */
+    var STATUS_ICON = {
+        pass: '<svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>',
+        warn: '<svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>',
+        fail: '<svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>'
+    };
+
+    $(document).on('click', '#bcsmcp-test-connection', function () {
+        var $btn = $(this);
+        var $out = $('#bcsmcp-test-results');
+        $btn.prop('disabled', true);
+        $out.prop('hidden', false).html('<p class="bcsmcp-help">' + escHtml(BcsMcp.strings.testing) + '</p>');
+
+        $.post(BcsMcp.ajaxUrl, { action: 'bcs_mcp_test_connection', nonce: nonce })
+          .done(function (r) {
+            if (!r.success) {
+                $out.html('<p class="bcsmcp-help">' + escHtml(r.data && r.data.message ? r.data.message : BcsMcp.strings.error) + '</p>');
+                return;
+            }
+            var html = '<ul class="bcsmcp-test-list">';
+            $.each(r.data.checks, function (i, c) {
+                html += '<li class="bcsmcp-test-item bcsmcp-test-item--' + c.status + '">';
+                html += '<span class="bcsmcp-test-item__icon">' + STATUS_ICON[c.status] + '</span>';
+                html += '<span class="bcsmcp-test-item__body"><strong>' + escHtml(c.label) + '</strong><span>' + escHtml(c.detail) + '</span></span>';
+                html += '</li>';
+            });
+            html += '</ul>';
+            $out.html(html);
+
+            var $ts = $('#bcsmcp-test-timestamp');
+            if ($ts.length && r.data.timestamp_display) {
+                $ts.text(BcsMcp.strings.lastTested + ' ' + r.data.timestamp_display).prop('hidden', false);
+            }
+
+            $('#bcsmcp-test-connection-label').text(BcsMcp.strings.retestConnection);
+          })
+          .fail(function () {
+            $out.html('<p class="bcsmcp-help">' + escHtml(BcsMcp.strings.error) + '</p>');
+          })
+          .always(function () {
+            $btn.prop('disabled', false);
+          });
+    });
+
+    /* ─── Disconnect AI Client ───────────────────────────────────────── */
+    $(document).on('click', '.bcsmcp-disconnect-client', function () {
+        var $btn = $(this);
+        var clientId = $btn.data('client-id');
+        if (!clientId) return;
+        if (!confirm(BcsMcp.strings.confirmDisconnect)) return;
+
+        $btn.prop('disabled', true);
+        $.post(BcsMcp.ajaxUrl, { action: 'bcs_mcp_revoke_client', nonce: nonce, client_id: clientId })
+          .done(function (r) {
+            if (!r.success) {
+                showNotice(r.data && r.data.message ? r.data.message : BcsMcp.strings.error, 'error');
+                $btn.prop('disabled', false);
+                return;
+            }
+            showNotice(r.data.message, 'success');
+            var $row = $('[data-client-row][data-client-id="' + clientId + '"]');
+            var $list = $row.closest('#bcsmcp-connected-clients, #bcsmcp-dash-connected-clients, .bcsmcp-health-clients');
+            $row.fadeOut(200, function () {
+                $(this).remove();
+                if (!$list.length || !$list.find('[data-client-row]').length) {
+                    location.reload();
+                }
+            });
+          })
+          .fail(function () {
+            showNotice(BcsMcp.strings.error, 'error');
+            $btn.prop('disabled', false);
+          });
+    });
+
+    /* ─── Review Notice ──────────────────────────────────────────────── */
+    function dismissReviewNotice(noticeAction) {
+        var $notice = $('#bcsmcp-review-notice');
+        $.post(BcsMcp.ajaxUrl, {
+            action:        'bcs_mcp_review_notice',
+            nonce:         $notice.data('nonce'),
+            notice_action: noticeAction
+        });
+        $notice.fadeOut(200, function () { $(this).remove(); });
+    }
+
+    $(document).on('click', '#bcsmcp-review-notice-review', function () {
+        dismissReviewNotice('reviewed');
+    });
+    $(document).on('click', '#bcsmcp-review-notice-later', function () {
+        dismissReviewNotice('later');
+    });
+    $(document).on('click', '#bcsmcp-review-notice-dismiss', function () {
+        dismissReviewNotice('dismiss');
     });
 
     /* ─── Copy to Clipboard ──────────────────────────────────────────── */
@@ -102,7 +233,7 @@
         var log;
         try { log = JSON.parse($(this).attr('data-log')); } catch (e) { return; }
 
-        var clientDisp = (log.mcp_server === 'ByteCore MCP Manager' || !log.mcp_server) ? 'Unknown' : log.mcp_server;
+        var clientDisp = (log.mcp_server === 'ByteCoreStack - MCP Connector for AI Tools' || !log.mcp_server) ? 'Unknown' : log.mcp_server;
 
         var html = '<table style="width:100%;border-collapse:collapse;font-size:.85rem;">';
         html += '<tr><td style="' + TD_LABEL + '">Tool</td><td style="' + TD_VAL + '"><code style="font-family:\'DM Mono\',monospace;font-size:.8rem;background:#1e2434;border:1px solid #2a3248;border-radius:4px;padding:1px 6px;color:#4f8ef7">' + escHtml(log.action || '') + '</code></td></tr>';
@@ -145,6 +276,7 @@
     var logActiveFilter = '';
     var logSortBy       = 'timestamp';
     var logSortOrder    = 'DESC';
+    var logPerPage      = parseInt($('#bcsmcp-per-page').val(), 10) || 20;
     var LOG_COLORS      = { Claude: '#4f8ef7', ChatGPT: '#10b981', Cursor: '#a855f7', Windsurf: '#0ea5e9', Gemini: '#f59e0b', Copilot: '#f97316', Unknown: '#6b7280' };
 
     function logDateStr(ts) {
@@ -216,7 +348,7 @@
             html += '<th>Details</th></tr></thead><tbody>';
 
             $.each(logs, function(i, log) {
-                var client    = (log.mcp_server === 'ByteCore MCP Manager' || !log.mcp_server) ? 'Unknown' : log.mcp_server;
+                var client    = (log.mcp_server === 'ByteCoreStack - MCP Connector for AI Tools' || !log.mcp_server) ? 'Unknown' : log.mcp_server;
                 var color     = LOG_COLORS[client] || '#7e8fa6';
                 var status    = log.status || 'success';
                 var badgeType = status === 'success' ? 'success' : (status === 'error' ? 'danger' : 'info');
@@ -227,19 +359,35 @@
                 html += '<td><code class="bcsmcp-code">' + escHtml(log.action || '') + '</code></td>';
                 html += '<td><span class="bcsmcp-client-tag" style="--ct-color:' + escHtml(color) + '">' + escHtml(client) + '</span></td>';
                 html += '<td><span class="bcsmcp-badge bcsmcp-badge--' + escHtml(badgeType) + '">' + escHtml(status.charAt(0).toUpperCase() + status.slice(1)) + '</span></td>';
-                html += '<td><button class="bcsmcp-btn bcsmcp-btn-ghost bcsmcp-btn-xs bcsmcp-log-view" data-log="' + escHtml(JSON.stringify(log)) + '">View</button></td>';
+                html += '<td><button class="bcsmcp-btn bcsmcp-btn-secondary bcsmcp-btn-xs bcsmcp-log-view" data-log="' + escHtml(JSON.stringify(log)) + '">';
+                html += '<svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M2.036 12.322a1.012 1.012 0 010-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178z"/><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/></svg>';
+                html += 'View</button></td>';
                 html += '</tr>';
             });
             html += '</tbody></table></div>';
 
+            var perPage = data.per_page || logPerPage;
+            html += '<div class="bcsmcp-pagination-bar"><div class="bcsmcp-per-page">';
+            html += '<label for="bcsmcp-per-page">Show</label>';
+            html += '<select id="bcsmcp-per-page" class="bcsmcp-filter-select bcsmcp-filter-select--sm">';
+            [10, 20, 50, 100].forEach(function (pp) {
+                html += '<option value="' + pp + '"' + (pp === perPage ? ' selected' : '') + '>' + pp + '</option>';
+            });
+            html += '</select><span>per page</span></div>';
+
             if (data.total_pages > 1) {
                 html += '<div class="bcsmcp-pagination">';
-                for (var p = 1; p <= data.total_pages; p++) {
+                paginationSequence(data.current_page, data.total_pages).forEach(function (p) {
+                    if (p === '...') {
+                        html += '<span class="bcsmcp-pagination__ellipsis">…</span>';
+                        return;
+                    }
                     var active = p === data.current_page ? ' bcsmcp-pagination__item--active' : '';
                     html += '<a href="#" class="bcsmcp-pagination__item' + active + '" data-page="' + p + '">' + p + '</a>';
-                }
+                });
                 html += '</div>';
             }
+            html += '</div>';
         }
 
         $('#bcsmcp-logs-results').html(html);
@@ -256,7 +404,8 @@
             date_from:     $('#bcsmcp-date-from').val() || '',
             date_to:       $('#bcsmcp-date-to').val() || '',
             orderby:       logSortBy,
-            order:         logSortOrder
+            order:         logSortOrder,
+            per_page:      logPerPage
         };
     }
 
@@ -363,6 +512,11 @@
         e.preventDefault();
         var page = parseInt($(this).data('page'), 10);
         if (page) { fetchLogs(page); }
+    });
+
+    $(document).on('change', '#bcsmcp-per-page', function () {
+        logPerPage = parseInt($(this).val(), 10) || 20;
+        fetchLogs(1);
     });
 
     /* ─── Escape: clear search ───────────────────────────────────────── */

@@ -349,6 +349,54 @@ class Token_Store {
         }
     }
 
+    /* ── Active Client Sessions ───────────────────────────────────────────── */
+
+    /**
+     * Lists distinct clients that currently hold a valid (non-revoked,
+     * non-expired) refresh token — i.e. clients that are actually able to
+     * mint new access tokens right now, not just ones that connected once.
+     */
+    public static function get_active_clients() {
+        global $wpdb;
+        $table = self::table();
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT client_id, MIN(created_at) AS connected_at, MAX(expires_at) AS expires_at
+                 FROM %i
+                 WHERE record_type = 'token' AND token_type = 'refresh' AND revoked = 0 AND expires_at > %s
+                 GROUP BY client_id
+                 ORDER BY connected_at DESC",
+                $table, gmdate( 'Y-m-d H:i:s' )
+            ),
+            ARRAY_A
+        );
+        if ( ! $rows ) { return []; }
+        foreach ( $rows as &$row ) {
+            $client = self::get_client( $row['client_id'] );
+            $row['client_name'] = $client['client_name'] ?? __( 'Unknown client', 'bcs-mcp-manager' );
+        }
+        return $rows;
+    }
+
+    /**
+     * Revokes every non-revoked access/refresh token for a given client,
+     * so it can no longer authenticate or refresh — used to manually mark
+     * a client "disconnected" on our side when the AI client itself never
+     * calls back to tell us it was removed.
+     */
+    public static function revoke_client( $client_id ) {
+        global $wpdb;
+        $table = self::table();
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+        return (int) $wpdb->query(
+            $wpdb->prepare(
+                "UPDATE %i SET revoked = 1 WHERE record_type = 'token' AND client_id = %s AND revoked = 0",
+                $table, $client_id
+            )
+        );
+    }
+
     /* ── Maintenance ───────────────────────────────────────────────────── */
 
     public static function reset_all_oauth_state() {
