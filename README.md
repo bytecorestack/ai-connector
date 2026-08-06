@@ -6,11 +6,12 @@ AI Connector turns your WordPress site into a fully working [Model Context Proto
 
 ## Features
 
-- **150+ WordPress AI tools** across 20 categories — content, commerce, SEO, media, users, taxonomies, menus, plugins, cache, and more
+- **316+ WordPress AI tools** across 26 categories — content, commerce, SEO, media, users, taxonomies, menus, plugins, cache, forms, LMS, analytics, security, and more
 - **OAuth 2.0 with PKCE** — full authorization code flow with Dynamic Client Registration (RFC 7591) and discovery endpoints (RFC 8414); no static API key to leak or rotate
 - **Multi-client** — works with Claude (Anthropic), ChatGPT (OpenAI), Gemini (Google), Cursor, Windsurf, and any MCP 2025-11-25-compatible client
-- **Auto-detects WooCommerce, Elementor, ACF, and Gravity Forms** — extra tools activate automatically when those plugins are present
+- **Auto-detects WooCommerce, Elementor, ACF, Gravity Forms, MonsterInsights, Sucuri Security, TranslatePress, and more** — extra tools activate automatically when those plugins are present
 - **Activity log** — every tool call is recorded locally in your own database; sensitive values are automatically redacted before writing
+- **Self-hosted fonts** — no external requests to Google Fonts or any CDN; fully self-contained
 - **Zero telemetry** — no analytics, no tracking, no outbound requests beyond what your AI client explicitly requests
 
 ## Requirements
@@ -51,9 +52,17 @@ Use the same URL in the MCP server settings under your AI tool's configuration p
 - Draft and publish posts, generate featured images, manage tags
 - View and refund WooCommerce orders, extend coupons, update stock
 - Fix missing or duplicate SEO metadata across all pages
-- Moderate comments, manage menus, update Elementor pages
+- Moderate comments, manage menus, update Elementor or Bricks pages
+- Trigger UpdraftPlus backups, manage FluentCRM contacts, run Site Health diagnostics
+- Pull analytics from MonsterInsights, check security status via Sucuri, translate content via TranslatePress
 - Clear cache, check database size, restore post revisions
-- Pull Gravity Forms entries into a summary
+- Pull Gravity Forms / WPForms / Ninja Forms entries into a summary
+
+## What's New in 1.2.0
+
+- **96+ new tools** — total now 316+ across all supported integrations
+- **New integrations:** MonsterInsights, Sucuri Security, TranslatePress, WP Mail SMTP configuration status
+- **Self-hosted fonts** — admin panel no longer makes any requests to Google Fonts CDN; DM Sans and DM Mono are now fully bundled
 
 ## Security
 
