@@ -50,10 +50,38 @@ class Server {
         }
 
         if ( ! $this->check_ip_allowlist() ) {
+            $this->log_rejection( 'ip_not_allowed', 'Rejected: caller IP is not on the configured allowlist.' );
             return $this->json_response( [ 'error' => [ 'code' => -32001, 'message' => 'IP not allowed.' ] ], 403 );
         }
 
         return null;
+    }
+
+    /**
+     * Records a rejected connection attempt to the Activity Log so an admin
+     * can actually see *why* an AI client failed to connect, instead of the
+     * log staying empty for every failure that never reaches a successful
+     * tool call. Deliberately NOT called for the routine "no Authorization
+     * header yet" 401 — that's a normal, expected first step of the OAuth
+     * discovery handshake for almost every legitimate client and would
+     * flood the log with noise rather than signal. Only called for
+     * meaningful rejections: a token that was actually presented and
+     * rejected, an IP-allowlist block, or a rate limit.
+     */
+    private function log_rejection( $action, $reason ) {
+        global $wpdb;
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+        $wpdb->insert(
+            $wpdb->prefix . 'bcs_mcp_logs',
+            [
+                'mcp_server'    => $this->detect_client(),
+                'action'        => $action,
+                'request_data'  => wp_json_encode( new \stdClass() ),
+                'response_data' => wp_json_encode( [ 'reason' => $reason ] ),
+                'status'        => 'error',
+            ],
+            [ '%s', '%s', '%s', '%s', '%s' ]
+        );
     }
 
     public function handle_mcp( \WP_REST_Request $request ) {
@@ -150,6 +178,7 @@ class Server {
         }
 
         if ( ! $this->check_rate_limit( $request ) ) {
+            $this->log_rejection( 'rate_limited', 'Rejected: more than 60 requests in one minute from this caller.' );
             return $this->json_response( [ 'error' => [ 'code' => -32029, 'message' => 'Rate limit exceeded. Max 60 requests/minute.' ] ], 429 );
         }
 
@@ -328,7 +357,10 @@ class Server {
 
     private function validate_bearer_token( $token ) {
         $token_data = \BCS_MCP\OAuth\Token_Store::validate_token( $token );
-        if ( ! $token_data ) { return new \WP_Error( 'invalid_token', 'Invalid or expired bearer token.' ); }
+        if ( ! $token_data ) {
+            $this->log_rejection( 'invalid_token', \BCS_MCP\OAuth\Token_Store::diagnose_invalid_token( $token ) );
+            return new \WP_Error( 'invalid_token', 'Invalid or expired bearer token.' );
+        }
         wp_set_current_user( (int) $token_data['user_id'] );
         if ( ! empty( $token_data['client_id'] ) ) {
             $client = \BCS_MCP\OAuth\Token_Store::get_client( $token_data['client_id'] );
@@ -5979,7 +6011,7 @@ class Server {
 
     private function is_sensitive_key( $key ) {
         if ( ! is_string( $key ) || $key === '' ) return false;
-        $needles = [ 'password', 'passwd', 'secret', 'salt', 'token', 'nonce', 'apikey', 'api_key', 'accesskey', 'access_key', 'private_key', 'public_key', 'client_secret', 'auth_key', 'bearer', 'license_key', 'consumer_secret', 'consumer_key', 'credentials' ];
+        $needles = [ 'password', 'passwd', 'pass', 'secret', 'salt', 'token', 'nonce', 'apikey', 'api_key', 'accesskey', 'access_key', 'private_key', 'public_key', 'client_secret', 'auth_key', 'bearer', 'license_key', 'consumer_secret', 'consumer_key', 'credentials' ];
         $key_lc  = strtolower( $key );
         foreach ( $needles as $needle ) { if ( strpos( $key_lc, $needle ) !== false ) return true; }
         return false;

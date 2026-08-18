@@ -334,6 +334,13 @@ class Settings_Page {
         check_ajax_referer( 'bcs_mcp_admin', 'nonce' );
         if ( ! current_user_can( 'manage_options' ) ) { wp_send_json_error( [ 'message' => 'Access denied.' ], 403 ); }
 
+        // The "OAuth discovery" admin notice (Well_Known_Notice) caches its
+        // own probe separately from the checks below. An admin clicking
+        // "Test Connection" clearly wants fresh state everywhere, not just
+        // in this panel — without this the notice can keep reporting a
+        // block for up to its own TTL after the admin has already fixed it.
+        \BCS_MCP\Admin\Well_Known_Notice::invalidate_check();
+
         $checks   = [];
         $settings = get_option( 'bcs_mcp_settings', [] );
         $enabled  = ! empty( $settings['enabled'] );
@@ -372,15 +379,74 @@ class Settings_Page {
                 'detail' => $discovery_response->get_error_message(),
             ];
         } else {
-            $code = wp_remote_retrieve_response_code( $discovery_response );
+            $code = (int) wp_remote_retrieve_response_code( $discovery_response );
             $body = json_decode( wp_remote_retrieve_body( $discovery_response ), true );
-            $ok   = 200 === (int) $code && is_array( $body ) && isset( $body['authorization_servers'] );
+            $ok   = 200 === $code && is_array( $body ) && isset( $body['authorization_servers'] );
+
+            if ( $ok ) {
+                $detail = __( 'AI clients can auto-discover your OAuth configuration.', 'bcs-mcp-manager' );
+            } elseif ( 404 === $code ) {
+                // A 404 has two very different causes that need different fixes:
+                // (a) WordPress itself handled the request and found no matching
+                //     rewrite rule (rules not flushed — fixable in wp-admin), or
+                // (b) the web server / CDN intercepted the request before it ever
+                //     reached PHP (common for dot-prefixed paths like .well-known,
+                //     often blocked by a blanket "deny access to dotfiles" rule at
+                //     the nginx/CDN level) — no WordPress setting can fix that.
+                // Distinguish them by checking whether this response carries any
+                // WordPress/PHP fingerprint at all, since a server-level block
+                // returns a static error page with none of them.
+                $content_type         = (string) wp_remote_retrieve_header( $discovery_response, 'content-type' );
+                $looks_like_wordpress = ( false !== stripos( $content_type, 'charset' ) );
+
+                if ( $looks_like_wordpress ) {
+                    $detail = __( 'Rewrite rules may not be flushed. Go to Settings → Permalinks and click Save Changes.', 'bcs-mcp-manager' );
+                } else {
+                    $detail = __( 'This response never reached WordPress (no PHP fingerprint found). Something is blocking /.well-known/ before PHP runs — usually your host or CDN, but an active security plugin\'s own firewall can do the same. Check any security plugin\'s firewall settings, then your host/CDN allowlist.', 'bcs-mcp-manager' );
+                }
+            } elseif ( in_array( $code, [ 401, 403, 406 ], true ) ) {
+                $detail = __( 'A firewall/security plugin (e.g. Wordfence, All In One WP Security, Sucuri) is blocking this request before WordPress handles it — the request never reached this plugin\'s code. Check that plugin\'s firewall/allowlist settings for this site\'s .well-known, /authorize, /token, /register, and /wp-json/bcs-mcp/* URLs, and disable any "restrict REST API to logged-in users" option.', 'bcs-mcp-manager' );
+            } elseif ( 429 === $code ) {
+                $detail = __( 'Rate-limited by a firewall or security plugin. Check its rate-limiting / brute-force protection settings for this URL.', 'bcs-mcp-manager' );
+            } elseif ( $code >= 500 ) {
+                $detail = __( 'The server returned an error for this request. Check your PHP/server error log for details.', 'bcs-mcp-manager' );
+            } else {
+                /* translators: %d: HTTP status code returned by the discovery endpoint. */
+                $detail = sprintf( __( 'Unexpected response (HTTP %d) — this often means a security plugin or firewall intercepted the request instead of WordPress. Check its firewall/allowlist settings.', 'bcs-mcp-manager' ), $code );
+            }
+
             $checks[] = [
                 'label'  => __( 'OAuth discovery endpoint reachable', 'bcs-mcp-manager' ),
                 'status' => $ok ? 'pass' : 'fail',
-                'detail' => $ok
-                    ? __( 'AI clients can auto-discover your OAuth configuration.', 'bcs-mcp-manager' )
-                    : __( 'Rewrite rules may not be flushed. Go to Settings → Permalinks and click Save Changes.', 'bcs-mcp-manager' ),
+                'detail' => $detail,
+            ];
+        }
+
+        $security_plugins = [
+            'wordfence/wordfence.php'                             => 'Wordfence Security',
+            'all-in-one-wp-security-and-firewall/wp-security.php' => 'All In One WP Security & Firewall',
+            'better-wp-security/better-wp-security.php'           => 'iThemes/Solid Security',
+            'sucuri-scanner/sucuri.php'                           => 'Sucuri Security',
+            'wp-cerber/wp-cerber.php'                              => 'WP Cerber Security',
+        ];
+        $active_security_plugins = [];
+        if ( ! function_exists( 'is_plugin_active' ) ) {
+            require_once ABSPATH . 'wp-admin/includes/plugin.php';
+        }
+        foreach ( $security_plugins as $plugin_file => $plugin_label ) {
+            if ( is_plugin_active( $plugin_file ) ) {
+                $active_security_plugins[] = $plugin_label;
+            }
+        }
+        if ( ! empty( $active_security_plugins ) ) {
+            $checks[] = [
+                'label'  => __( 'Security plugin firewall settings', 'bcs-mcp-manager' ),
+                'status' => 'warn',
+                'detail' => sprintf(
+                    /* translators: %s: comma-separated list of detected security plugin names. */
+                    __( 'Detected: %s. These plugins can block AI clients even when every check above passes, because their firewall runs before WordPress and before this plugin gets a chance to respond. If an AI client still can\'t connect, add an allowlist rule for this site\'s .well-known, /authorize, /token, /register, and /wp-json/bcs-mcp/* URLs, disable any "restrict REST API to logged-in users" setting, and allow the HTTP DELETE method for those URLs.', 'bcs-mcp-manager' ),
+                    esc_html( implode( ', ', $active_security_plugins ) )
+                ),
             ];
         }
 

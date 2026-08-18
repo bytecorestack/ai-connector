@@ -3,7 +3,7 @@
  * Plugin Name: ByteCoreStack - MCP Connector for AI Tools
  * Plugin URI:  https://bytecorestack.com/plugins/ai-connector/
  * Description: Free WordPress AI plugin and MCP server — connects Claude, ChatGPT, Gemini, Cursor, Windsurf, and any MCP-compatible AI client to WordPress. Includes 316+ WordPress AI tools, OAuth 2.0 with PKCE, activity logging, and an admin dashboard.
- * Version:     1.2.0
+ * Version:     1.2.1
  * Author:      ByteCore Stack
  * Author URI:  https://bytecorestack.com
  * License:     GPL-2.0+
@@ -15,7 +15,7 @@
 
 if ( ! defined( 'ABSPATH' ) ) { exit; }
 
-define( 'BCS_MCP_VERSION',    '1.2.0' );
+define( 'BCS_MCP_VERSION',    '1.2.1' );
 define( 'BCS_MCP_PLUGIN_FILE', __FILE__ );
 define( 'BCS_MCP_PLUGIN_DIR',  plugin_dir_path( __FILE__ ) );
 define( 'BCS_MCP_PLUGIN_URL',  plugin_dir_url( __FILE__ ) );
@@ -77,6 +77,7 @@ add_action( 'plugins_loaded', function () {
     if ( is_admin() ) {
         new \BCS_MCP\Admin\Settings_Page();
         new \BCS_MCP\Admin\Review_Notice();
+        new \BCS_MCP\Admin\Well_Known_Notice();
     }
 } );
 
@@ -137,6 +138,28 @@ add_action( 'rest_api_init', function () {
     $controller = new \BCS_MCP\API\REST_Controller();
     $controller->register_routes();
 } );
+
+/* ── Don't let another plugin's blanket REST lockdown block MCP clients ──────
+ * Security plugins (Wordfence, All In One WP Security, iThemes/Solid Security,
+ * etc.) commonly ship a "restrict the REST API to logged-in users" toggle that
+ * hooks rest_authentication_errors and rejects every anonymous REST request.
+ * Our MCP/OAuth routes are intentionally anonymous at the WP-login level —
+ * they authenticate the caller themselves via OAuth Bearer token inside
+ * handle_mcp()/validate_auth(), so a login-session check is the wrong gate for
+ * them. Un-set any error a lower-priority filter already attached, but only
+ * for our own namespace — every other route stays subject to whatever the
+ * security plugin decided.
+ */
+add_filter( 'rest_authentication_errors', function ( $result ) {
+    if ( ! is_wp_error( $result ) ) {
+        return $result;
+    }
+    $uri = isset( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '';
+    if ( false !== strpos( $uri, 'bcs-mcp/v1' ) ) {
+        return null;
+    }
+    return $result;
+}, PHP_INT_MAX );
 
 /* ── Log Retention Cron ─────────────────────────────────────────────────── */
 add_action( 'bcs_mcp_log_cleanup', function () {

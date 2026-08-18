@@ -155,6 +155,33 @@ class Token_Store {
         return $row ?: false;
     }
 
+    /**
+     * Diagnoses *why* a bearer token failed validate_token(), for the
+     * Activity Log — "invalid or expired" collapses several very different
+     * causes (token never existed, was revoked, or genuinely expired) into
+     * one generic reason, which makes a real problem look identical to a
+     * client just sending garbage. Not used for the auth decision itself
+     * (validate_token() alone remains the source of truth there) — only to
+     * make the rejection log entry actionable.
+     */
+    public static function diagnose_invalid_token( $raw_token ) {
+        global $wpdb;
+        $table = self::table();
+        $hash  = hash( 'sha256', $raw_token );
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+        $row = $wpdb->get_row(
+            $wpdb->prepare(
+                "SELECT revoked, expires_at FROM %i WHERE record_type = 'token' AND token_hash = %s AND token_type = 'access' LIMIT 1",
+                $table, $hash
+            ),
+            ARRAY_A
+        );
+        if ( ! $row ) { return 'no matching access token found — never issued, or issued by a different site/environment'; }
+        if ( ! empty( $row['revoked'] ) ) { return 'token was explicitly revoked (e.g. via Reset OAuth State or Disconnect)'; }
+        if ( strtotime( $row['expires_at'] ) <= time() ) { return 'token expired at ' . $row['expires_at'] . ' UTC'; }
+        return 'unknown';
+    }
+
     public static function consume_refresh_token( $raw_refresh_token ) {
         global $wpdb;
         $table = self::table();

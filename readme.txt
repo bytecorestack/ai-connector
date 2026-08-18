@@ -4,7 +4,7 @@ Contributors: bytecorestack
 Tags: mcp, ai, claude, chatgpt, mcp-server
 Requires at least: 6.2
 Tested up to: 7.0
-Stable tag: 1.2.0
+Stable tag: 1.2.1
 Requires PHP: 7.4
 License: GPL-2.0+
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -25,16 +25,47 @@ See the Other Notes tab below for the full category breakdown, supported AI clie
 
 1. Upload the `bcs-mcp-manager` folder to `/wp-content/plugins/`, or install directly from the WordPress.org plugin directory.
 2. Activate the plugin via **Plugins → Installed Plugins**.
-3. Go to **ByteCoreStack - MCP Connector for AI Tools → Settings** and enable the MCP server.
-4. Copy the MCP URL shown on the **Dashboard** page.
-5. Paste the MCP URL into your AI client (Claude.ai, Claude Desktop, ChatGPT, Gemini, Cursor, or Windsurf) and complete the one-time OAuth authorization.
-6. Open the **Activity Log** to confirm tool calls are arriving, and use the **WP Dashboard widget** to keep an eye on activity going forward.
+3. **Running Wordfence, All In One WP Security, or a similar security plugin?** Check its firewall settings for a "restrict/disable the REST API for logged-out users" toggle and turn it off (or allowlist this plugin's URLs) *before* connecting an AI client — see the dedicated FAQ entry below. This is the single most common reason a connection fails on the first try.
+4. Go to **ByteCoreStack - MCP Connector for AI Tools → Settings** and enable the MCP server.
+5. Copy the MCP URL shown on the **Dashboard** page.
+6. Paste the MCP URL into your AI client (Claude.ai, Claude Desktop, ChatGPT, Gemini, Cursor, or Windsurf) and complete the one-time OAuth authorization.
+7. Open the **Activity Log** to confirm tool calls are arriving, and use the **WP Dashboard widget** to keep an eye on activity going forward.
 
 == Frequently Asked Questions ==
 
 = Is ByteCoreStack - MCP Connector for AI Tools free? =
 
 Yes, the plugin is completely free with no premium tiers, license keys, usage caps, or feature paywalls — every tool listed in this readme is included.
+
+= I have Wordfence, All In One WP Security, or another security plugin — do I need to change anything before connecting? =
+
+**Possibly, yes — check this before you report a connection failure as a bug.** Security plugins commonly ship a firewall setting that restricts or disables the WordPress REST API for anyone who isn't logged into wp-admin. This plugin's MCP/OAuth endpoints are *intentionally* reachable without a WordPress login — they authenticate the AI client themselves via OAuth 2.0 Bearer tokens, not a WordPress session — so that kind of blanket "REST API requires login" setting is the wrong gate for them.
+
+As of version 1.2.1, this plugin automatically exempts its own routes from that specific kind of lockdown, so most users won't need to do anything. But if a connection still fails after updating:
+
+1. In your security plugin's firewall settings, look for a "restrict/disable the REST API for logged-out users" (or similarly worded) toggle and turn it off, or add an allowlist entry for this plugin's URLs instead.
+2. Allowlist these paths specifically: `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/authorize`, `/token`, `/register`, and `/wp-json/bcs-mcp/*`.
+3. Make sure the HTTP `DELETE` method isn't blocked for `/wp-json/bcs-mcp/*` — some firewalls block it by default (used for MCP session cleanup).
+4. Run **ByteCoreStack - MCP Connector for AI Tools → Diagnostics → Test Connection** — it detects active security plugins and gives you a specific, current status for each check rather than a generic pass/fail.
+
+**Two important exceptions this plugin cannot fix on its own — but will now tell you about automatically (as of 1.2.1) via a dismissible notice on the Plugins screen and this plugin's own screens:**
+
+* Some hosting environments (particularly nginx-based hosts and some CDNs) block access to any dot-prefixed path — like `.well-known/`, `.env`, or `.git` — at the web server level, before the request ever reaches WordPress or PHP. If Diagnostics or the admin notice reports that the discovery endpoint's response "never reached WordPress," that's this case: no WordPress or security-plugin setting can fix it, because it's not being blocked by WordPress or the plugin — it's blocked by the server/CDN infrastructure itself. You'll need to ask your hosting provider (or your CDN, e.g. Cloudflare, Sucuri) to explicitly allow `/.well-known/*` through, since OAuth (RFC 8414) requires that path to be reachable.
+
+  **SiteGround specifically** is the most commonly reported case of this. SiteGround's nginx reserves the entire `/.well-known/` prefix for their own SSL certificate (ACME) validation and returns a 404 for anything else under it — fleet-wide, and per multiple independent reports SiteGround support has declined to adjust this per-site, so a support ticket may not resolve it. You can confirm you're on SiteGround by checking the response headers at `https://yoursite.com/.well-known/oauth-authorization-server` for `X-CDN-C: static` (SiteGround's free CDN tier signature). If that's your situation, the two working paths are:
+  1. **Put Cloudflare (free tier works) in front of your site**, and add a Cloudflare Worker or Page Rule that intercepts `/.well-known/oauth-authorization-server` and `/.well-known/oauth-protected-resource` specifically and serves/proxies them before the request ever reaches SiteGround's nginx. This is the workaround other SiteGround-hosted sites in this situation have used successfully.
+  2. Ask SiteGround support anyway to allowlist those two specific paths for your domain — low odds based on other reports, but it costs nothing to ask.
+* Some hosts redirect `POST /register` to `/register/` with an HTTP 301 (a generic trailing-slash canonicalization rule). OAuth clients don't follow redirects on POST requests, so registration silently dies before it ever reaches this plugin — even when `.well-known/` discovery works perfectly fine. This is also a web-server config issue, not a WordPress setting; ask your host to exempt `/register`, `/token`, and `/authorize` from trailing-slash redirects.
+
+= My host blocks /.well-known/ and won't fix it (e.g. SiteGround) — can I manually add an OAuth Client ID in my AI client to work around it? =
+
+**Maybe, and it's worth trying, but understand what it does and doesn't fix before you spend time on it.** This plugin has no admin screen for pre-creating a Client ID/Secret — the only way to get one is to call this plugin's own `/register` endpoint directly (the same endpoint your AI client would normally call automatically):
+
+`curl -X POST https://yoursite.com/register -H "Content-Type: application/json" -d '{"client_name": "Claude", "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"], "token_endpoint_auth_method": "client_secret_post", "grant_types": ["authorization_code", "refresh_token"]}'`
+
+The JSON response contains `client_id` and `client_secret` — paste both into your AI client's connector settings.
+
+**The catch:** supplying a Client ID only skips the *registration* step. Your AI client still needs to know where `/authorize` and `/token` live, and it normally learns that by reading `/.well-known/oauth-authorization-server` — the exact document that's blocked in this scenario. A Client ID alone doesn't tell it where to send the user for consent or where to exchange the authorization code. Before generating one, check whether your AI client's connector settings *also* have fields to manually specify the authorization and token endpoint URLs (`https://yoursite.com/authorize` and `https://yoursite.com/token`) alongside the Client ID/Secret. If those fields don't exist, this workaround won't fully solve a blocked `.well-known/` path — you'll need the Cloudflare-in-front-of-your-host fix described in the previous FAQ entry instead.
 
 = Will updating to version 1.1.0 break my existing AI connection or settings? =
 
@@ -150,7 +181,10 @@ Database restores can leave your AI client holding OAuth credentials that no lon
 
 = I see "Couldn't register with sign-in service" in Claude =
 
-This usually means the OAuth rewrite rules haven't been flushed. Log in to wp-admin — the plugin auto-flushes on the first admin page load after each update. If the error persists, go to **Settings → Permalinks** and click **Save Changes**.
+Claude shows this when it can't reach `/register` or the `/.well-known/oauth-authorization-server` discovery endpoint it depends on. There are two distinct causes with different fixes:
+
+1. **OAuth rewrite rules haven't been flushed.** Log in to wp-admin — the plugin auto-flushes on the first admin page load after each update. If the error persists, go to **Settings → Permalinks** and click **Save Changes**.
+2. **Your web server or CDN is blocking `/.well-known/*` before it ever reaches WordPress.** This is a different problem than #1, and no WordPress or plugin setting can fix it. Many nginx-based hosts ship a blanket rule blocking any dot-prefixed path (meant to block `.env`/`.git`/`.htaccess` exposure) that also catches `.well-known/`, which OAuth (RFC 8414) requires to be reachable. You can tell the two apart: visit `https://yoursite.com/.well-known/oauth-authorization-server` directly in a browser — if you get your site's normal 404 page, it's #1; if you get a bare, unstyled 404 with no site branding at all (or the connection just times out), it's #2. For #2, run **Diagnostics → Test Connection** — as of 1.2.1 it detects this specific case and tells you plainly. The fix has to happen at the server/CDN level: ask your host or CDN provider (e.g. Cloudflare) to explicitly allow `/.well-known/*` through their firewall/dotfile-blocking rule.
 
 = Cursor says it can't establish a session =
 
@@ -168,9 +202,19 @@ OAuth 2.0 requires HTTPS for security, and most AI clients will refuse to connec
 
 Go to **ByteCoreStack - MCP Connector for AI Tools → Settings** → Reset OAuth State. This revokes all tokens and clears all registered clients. Any connected AI client will need to re-authorize.
 
+= I see "This connector has no tools available" the first time I connect, but disconnecting and reconnecting fixes it. Is this a bug in the plugin? =
+
+No — this is a **confirmed Claude Desktop client bug**, not a server-side issue. Anthropic's own GitHub tracker documents it (issue #60222 and related reports #5826, #22299, #23736, #14807, #38343): the first `tools/list` call after connecting a Streamable HTTP + OAuth connector can fail or return empty in Claude Desktop specifically, and the affected server's own logs show **zero incoming traffic** during the failure — proving the request never left the client. The same connection works without issue through Claude Code CLI and Claude.ai web the whole time. Anthropic closed the issue as "not planned," so there's no fix timeline, and nothing on the server side can prevent it since it happens before any request reaches this plugin.
+
+The workaround is exactly what fixes it for you: disconnect and reconnect the connector, which re-runs `initialize`/`tools/list` and typically restores the tool list. If a tool call ever seems to hang or silently no-op right after reconnecting, try it once more — the same report notes the very first call can occasionally still fail once before settling.
+
 = My connection broke after a plugin or theme update. Where do I start troubleshooting? =
 
 Update to the latest version of ByteCoreStack - MCP Connector for AI Tools first — most connection issues are fixed in the next release. If the problem persists: (1) temporarily deactivate other plugins to rule out a conflict, (2) check that your caching plugin or CDN excludes `/wp-json/bcs-mcp/*`, (3) reset OAuth state from Settings and reconnect, (4) check the Activity Log for the specific error status on the failing tool call.
+
+= I have Wordfence, All In One WP Security, or another security plugin — my AI client can't connect. What do I do? =
+
+See "I have Wordfence, All In One WP Security, or another security plugin — do I need to change anything before connecting?" near the top of this FAQ for the full walkthrough (what this plugin already handles automatically, what to allowlist manually, and the separate server/CDN-level `.well-known` blocking case that no plugin setting can fix).
 
 == Screenshots ==
 
@@ -183,6 +227,20 @@ Update to the latest version of ByteCoreStack - MCP Connector for AI Tools first
 7. Claude connector page — tools list and permission settings for the connection.
 
 == Changelog ==
+
+= 1.2.1 =
+* Fixed: uninstalling the plugin left the `bcs_mcp_review_notice` option behind instead of removing it along with the plugin's other options, contradicting this readme's "clean uninstall, no orphaned data" claim
+* Hardened: the sensitive-value redaction list (used by the Activity Log and by generic postmeta/usermeta read tools) now also matches meta keys containing the bare substring `pass` — e.g. a third-party plugin storing a credential under a key like `smtp_pass` or `ftp_pass` is now redacted; previously only keys containing the full word `password` or `passwd` were caught
+* Fixed: security plugins that ship a "restrict the REST API to logged-in users" toggle (Wordfence, All In One WP Security, and similar) could block AI clients entirely, since this plugin's MCP/OAuth routes are intentionally anonymous at the WordPress-login level and authenticate the caller themselves via OAuth Bearer token. This plugin's own routes are now automatically exempted from that kind of blanket lockdown set by another plugin.
+* Diagnostics: the "OAuth discovery endpoint reachable" check now gives a specific, actionable message based on the actual HTTP status returned (401/403/406 now correctly points at a firewall/security-plugin block instead of the generic "rewrite rules" message) instead of one generic failure message for every cause
+* Diagnostics: added a new check that detects active security plugins (Wordfence, All In One WP Security, iThemes/Solid Security, Sucuri Security, WP Cerber) and lists exactly which URLs and HTTP methods to allowlist in their firewall if a client still can't connect
+* Diagnostics: the discovery-endpoint check now also detects when a 404 response never actually reached WordPress at all (identified by the response missing any PHP/WordPress fingerprint). Previously this was misreported as "rewrite rules not flushed," which sent people to the wrong settings screen; it now correctly says this needs a firewall/allowlist fix, and explicitly names any active security plugin that could be the cause (its own protection layer, e.g. Wordfence's "Extended Protection" mode, can run before WordPress loads exactly like a host or CDN block would) rather than only pointing at the host/CDN
+* Added a dedicated FAQ entry with step-by-step guidance for Wordfence/AIOS/firewall-blocked connections and for the server/CDN-level `.well-known` blocking case
+* New: a proactive admin notice (shown on the Plugins screen and this plugin's own screens, not just when you manually run Diagnostics) that detects OAuth discovery/registration problems automatically — a host or CDN blocking `/.well-known/*` before PHP runs, Sucuri/CloudProxy specifically, a response that's HTML instead of JSON (another plugin or theme intercepting the request), Plain permalinks, or a host redirecting `POST /register` to `/register/` with a 301 (which OAuth clients don't follow, silently breaking registration even when discovery works). Each case gets its own specific fix, and the notice is dismissible and re-checkable per admin
+* Fixed: clicking "Test Connection" on the Diagnostics page didn't clear the separate cache the admin notice above uses, so the notice could keep reporting an already-fixed problem for up to its own refresh interval. Both now refresh together
+* Fixed: a rejected connection attempt (an invalid/expired token, an IP-allowlist block, or a rate limit) never appeared in the Activity Log at all — only successful tool calls were recorded, so a failing connection looked like total silence with nothing to debug from. These rejections are now logged with a specific reason (e.g. "token was explicitly revoked" vs. "token expired at ... UTC" vs. "no matching access token found — never issued, or issued by a different site/environment") instead of the generic "invalid or expired" message alone. The routine unauthenticated request every OAuth client sends first (before it has a token) is deliberately not logged, since logging that would flood the log with noise rather than signal
+* Documentation: identified SiteGround specifically (via its `X-CDN-C: static` free-CDN response header) as the most common cause of the "host/CDN blocking `.well-known/`" case — SiteGround's nginx reserves that entire path prefix for its own SSL certificate validation, fleet-wide, and per multiple reports won't adjust it per-site even on request. Added FAQ guidance covering how to identify it, the Cloudflare-edge-proxy workaround other SiteGround-hosted sites have used, and the tradeoffs of working around it by manually supplying an OAuth Client ID/Secret in your AI client instead of relying on automatic discovery
+* Documentation: added an FAQ entry explaining "This connector has no tools available" on a first-time connection that resolves after disconnect/reconnect — confirmed via Anthropic's own issue tracker to be a Claude Desktop client-side bug (zero traffic reaches the server during the failure), not something a server-side fix can address
 
 = 1.2.0 =
 * Added 96+ new WordPress AI tools, bringing the total to 316+ across all supported integrations
@@ -287,6 +345,9 @@ This release adds 56 new WordPress MCP tools (215+ total, up from 150+), six mor
 * Translation-ready: full `.pot` file included in `/languages` for translators
 
 == Upgrade Notice ==
+
+= 1.2.1 =
+Fixes AI clients being blocked by Wordfence/All In One WP Security-style "REST API requires login" settings, improves connection diagnostics to identify firewall/security-plugin blocks specifically, closes an uninstall option-cleanup gap, and widens sensitive-value redaction to catch more credential-shaped meta keys. Fully backward compatible, no reconnection needed.
 
 = 1.1.0 =
 Adds 56 new tools (SEO, forms, LMS, EDD, page builders, backups, CRM, BuddyPress, Events Calendar, WooCommerce subscriptions/bookings), a security fix, and bug fixes. Fully backward compatible, no reconnection needed. Renamed to "ByteCoreStack - MCP Connector for AI Tools."

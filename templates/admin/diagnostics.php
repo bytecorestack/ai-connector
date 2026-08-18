@@ -10,7 +10,8 @@ $check_items = [
     [ 'label' => __( 'Server enabled', 'bcs-mcp-manager' ),           'detail' => __( 'The toggle in Settings.', 'bcs-mcp-manager' ) ],
     [ 'label' => __( 'HTTPS', 'bcs-mcp-manager' ),                    'detail' => __( 'Required by OAuth and most AI clients.', 'bcs-mcp-manager' ) ],
     [ 'label' => __( 'Pretty permalinks', 'bcs-mcp-manager' ),        'detail' => __( 'Plain permalinks can make REST routes unreliable.', 'bcs-mcp-manager' ) ],
-    [ 'label' => __( 'OAuth discovery reachable', 'bcs-mcp-manager' ), 'detail' => __( 'Confirms rewrite rules were flushed so clients can auto-configure.', 'bcs-mcp-manager' ) ],
+    [ 'label' => __( 'OAuth discovery reachable', 'bcs-mcp-manager' ), 'detail' => __( 'Confirms rewrite rules were flushed and nothing is blocking the request before it reaches WordPress.', 'bcs-mcp-manager' ) ],
+    [ 'label' => __( 'Security plugin firewall settings', 'bcs-mcp-manager' ), 'detail' => __( 'Flags Wordfence, All In One WP Security, and similar plugins whose firewall can block AI clients even when every other check passes.', 'bcs-mcp-manager' ) ],
     [ 'label' => __( 'Active AI client sessions', 'bcs-mcp-manager' ), 'detail' => __( 'Whether any AI client currently holds a valid session — separate from whether the server is merely reachable.', 'bcs-mcp-manager' ) ],
 ];
 
