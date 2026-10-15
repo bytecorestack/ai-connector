@@ -1,0 +1,1850 @@
+# Copyright (C) 2026 ByteCore Stack
+# This file is distributed under the GPL-2.0+.
+msgid ""
+msgstr ""
+"Project-Id-Version: ByteCoreStack - MCP Connector for AI Tools 1.2.5\n"
+"Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/bcs-mcp-manager\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"POT-Creation-Date: 2026-10-15T12:43:39+02:00\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"X-Generator: WP-CLI 2.12.0\n"
+"X-Domain: bcs-mcp-manager\n"
+
+#. Plugin Name of the plugin
+#: bcs-mcp-manager.php
+#: includes/Admin/Settings_Page.php:34
+msgid "ByteCoreStack - MCP Connector for AI Tools"
+msgstr ""
+
+#. Plugin URI of the plugin
+#: bcs-mcp-manager.php
+msgid "https://bytecorestack.com/plugins/ai-connector/"
+msgstr ""
+
+#. Description of the plugin
+#: bcs-mcp-manager.php
+msgid "MCP server for WordPress. Connect Claude, ChatGPT, Cursor, and other MCP-compatible AI clients with OAuth 2.0 (PKCE) and use 360 tools for content, WooCommerce, and SEO, with an activity log and admin dashboard."
+msgstr ""
+
+#. Author of the plugin
+#: bcs-mcp-manager.php
+msgid "ByteCore Stack"
+msgstr ""
+
+#. Author URI of the plugin
+#: bcs-mcp-manager.php
+msgid "https://bytecorestack.com"
+msgstr ""
+
+#: bcs-mcp-manager.php:193
+#: templates/admin/dashboard.php:628
+#: templates/admin/partials/connection-wizard.php:304
+msgid "Settings"
+msgstr ""
+
+#: bcs-mcp-manager.php:204
+msgid "ByteCoreStack - MCP Connector for AI Tools — Activity (7 days)"
+msgstr ""
+
+#: bcs-mcp-manager.php:232
+msgid "Total"
+msgstr ""
+
+#: bcs-mcp-manager.php:236
+#: templates/admin/logs.php:175
+#: templates/admin/logs.php:298
+msgid "Success"
+msgstr ""
+
+#: bcs-mcp-manager.php:240
+#: includes/Admin/Settings_Page.php:129
+#: templates/admin/dashboard.php:761
+#: templates/admin/diagnostics.php:75
+#: templates/admin/logs.php:139
+msgid "Failed"
+msgstr ""
+
+#: bcs-mcp-manager.php:248
+msgid "Success rate"
+msgstr ""
+
+#: bcs-mcp-manager.php:272
+msgid "Last 7 days"
+msgstr ""
+
+#: bcs-mcp-manager.php:274
+msgid "Dashboard"
+msgstr ""
+
+#: bcs-mcp-manager.php:275
+msgid "View log →"
+msgstr ""
+
+#: includes/Admin/Review_Notice.php:45
+msgid "Glad ByteCoreStack - MCP Connector for AI Tools has been working for you — it's handled quite a few tool calls already."
+msgstr ""
+
+#: includes/Admin/Review_Notice.php:46
+msgid "Mind leaving a quick review? It genuinely helps a small free plugin get found."
+msgstr ""
+
+#: includes/Admin/Review_Notice.php:50
+msgid "Leave a review"
+msgstr ""
+
+#: includes/Admin/Review_Notice.php:53
+msgid "Remind me later"
+msgstr ""
+
+#: includes/Admin/Review_Notice.php:56
+msgid "No thanks"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:35
+#: templates/admin/authorize.php:24
+msgid "MCP Connector"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:46
+#: includes/Admin/Settings_Page.php:47
+#: templates/admin/dashboard.php:617
+#: templates/admin/partials/page-nav.php:5
+msgid "Overview"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:55
+#: includes/Admin/Settings_Page.php:56
+msgid "Connect & Settings"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:64
+#: includes/Admin/Settings_Page.php:65
+msgid "Connection Health"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:73
+#: includes/Admin/Settings_Page.php:74
+#: templates/admin/logs.php:95
+#: templates/admin/partials/page-nav.php:8
+msgid "Activity"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:104
+#: includes/Admin/Settings_Page.php:246
+msgid "Settings saved."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:105
+msgid "An error occurred."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:106
+msgid "Disconnect all clients? Each client will need to connect again."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:107
+msgid "Clear all activity logs? This cannot be undone."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:108
+msgid "Disconnect this client? It will need to reconnect and re-authorize before it can use the MCP server again."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:109
+msgid "Running checks…"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:110
+#: templates/admin/diagnostics.php:127
+msgid "Last tested:"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:111
+#: templates/admin/diagnostics.php:135
+msgid "Run test again"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:112
+#: templates/admin/diagnostics.php:119
+msgid "All checks passed."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:113
+#: templates/admin/diagnostics.php:121
+msgid "Some checks need attention."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:114
+msgid "The test could not finish. Try again."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:115
+#: templates/admin/diagnostics.php:109
+msgid "Not tested"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:116
+#: templates/admin/dashboard.php:819
+#: templates/admin/diagnostics.php:105
+msgid "Ready"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:117
+#: templates/admin/diagnostics.php:107
+#: templates/admin/diagnostics.php:156
+msgid "Needs attention"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:118
+msgid "Checking"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:119
+#: templates/admin/logs.php:176
+#: templates/admin/logs.php:298
+msgid "Error"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:120
+#: includes/Admin/Settings_Page.php:127
+#: templates/admin/diagnostics.php:73
+#: templates/admin/diagnostics.php:156
+msgid "Passed"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:121
+msgid "Undo this change? WordPress restores the previous version, or moves the item back out of Trash."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:122
+#: templates/admin/logs.php:315
+msgid "Undo"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:123
+#: templates/admin/logs.php:318
+msgid "Undone"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:124
+msgid "Undoing…"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:125
+msgid "Can be undone until"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:126
+msgid "This change has already been undone."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:128
+#: templates/admin/diagnostics.php:74
+msgid "Warning"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:130
+msgid "Checking your site..."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:131
+msgid "Starting verification. Next, send the prompt in your AI app."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:132
+msgid "Your site is ready. Choose an AI client in step 2."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:133
+msgid "Fix the failed checks, then test again."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:134
+msgid "Now paste the prompt into your connected AI app and press Send. Approve the tool call if asked. This page is listening for the result."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:135
+msgid "Connection verified. The client completed a read-only tool call."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:136
+msgid "The test expired. Start a new test and try the prompt again."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:137
+msgid "No successful call yet. Send the prompt in your AI app, then return here and select Check again."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:138
+msgid "Copied"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:139
+msgid "Prompt copied. After starting verification here, paste and send it in your AI app."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:140
+#: templates/admin/partials/connection-wizard.php:253
+msgid "Step 1 of 3"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:141
+msgid "Step 2 of 3"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:142
+msgid "Step 3 of 3"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:143
+#: templates/admin/partials/connection-wizard.php:254
+msgid "Continue to setup"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:144
+msgid "Next: Verify connection"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:145
+msgid "Finish"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:146
+msgid "Endpoint copied. Paste it in the client portal and approve the WordPress connection."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:147
+msgid "The client portal opened. Copy the endpoint URL from this page and paste it there."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:148
+#: templates/admin/settings.php:45
+msgid "Enabled — your site is accepting AI client connections."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:149
+#: templates/admin/settings.php:46
+msgid "Disabled — turn this on so AI clients can connect to your site."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:217
+#: includes/Admin/Settings_Page.php:222
+#: includes/Admin/Settings_Page.php:227
+#: includes/Admin/Settings_Page.php:232
+#: includes/Admin/Settings_Page.php:258
+#: includes/Admin/Settings_Page.php:361
+#: includes/Admin/Settings_Page.php:430
+#: includes/Admin/Settings_Page.php:728
+#: includes/Admin/Settings_Page.php:743
+#: includes/Admin/Settings_Page.php:759
+msgid "Access denied."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:253
+msgid "OAuth state reset."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:363
+msgid "Missing activity entry."
+msgstr ""
+
+#. translators: 1: number of items restored, 2: number of items that could not be restored.
+#: includes/Admin/Settings_Page.php:374
+#, php-format
+msgid "Undone: %1$d item(s) restored, %2$d could not be restored."
+msgstr ""
+
+#. translators: %d: number of items restored.
+#: includes/Admin/Settings_Page.php:376
+#, php-format
+msgid "Undone: %d item restored."
+msgid_plural "Undone: %d items restored."
+msgstr[0] ""
+msgstr[1] ""
+
+#: includes/Admin/Settings_Page.php:378
+msgid "Nothing could be restored. The item may have been permanently deleted or changed again."
+msgstr ""
+
+#. translators: %d: Number of log entries deleted.
+#: includes/Admin/Settings_Page.php:421
+#, php-format
+msgid "%d log deleted."
+msgid_plural "%d logs deleted."
+msgstr[0] ""
+msgstr[1] ""
+
+#: includes/Admin/Settings_Page.php:498
+msgid "MCP server enabled"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:501
+msgid "The server will accept connections."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:502
+msgid "Turn on \"Enable MCP Server\" above, then run this test again."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:510
+msgid "Site uses HTTPS"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:513
+msgid "Required for OAuth — looks good."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:515
+msgid "Local clients on this computer can use localhost. Cloud clients need a publicly reachable HTTPS site."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:516
+msgid "Most AI clients require HTTPS. Install an SSL certificate before connecting."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:522
+msgid "Pretty permalinks enabled"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:525
+msgid "REST routes are addressable."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:526
+msgid "Go to Settings → Permalinks and choose any structure other than \"Plain\" for the most reliable connections."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:533
+#: includes/Admin/Settings_Page.php:576
+msgid "OAuth discovery endpoint reachable"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:543
+msgid "AI clients can auto-discover your OAuth configuration."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:559
+msgid "Rewrite rules may not be flushed. Go to Settings → Permalinks and click Save Changes."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:561
+msgid "This response never reached WordPress (no PHP fingerprint found). Something is blocking /.well-known/ before PHP runs — usually your host or CDN, but an active security plugin's own firewall can do the same. Check any security plugin's firewall settings, then your host/CDN allowlist."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:564
+msgid "A firewall/security plugin (e.g. Wordfence, All In One WP Security, Sucuri) is blocking this request before WordPress handles it — the request never reached this plugin's code. Check that plugin's firewall/allowlist settings for this site's .well-known, /authorize, /token, /register, and /wp-json/bcs-mcp/* URLs, and disable any \"restrict REST API to logged-in users\" option."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:566
+msgid "Rate-limited by a firewall or security plugin. Check its rate-limiting / brute-force protection settings for this URL."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:568
+msgid "The server returned an error for this request. Check your PHP/server error log for details."
+msgstr ""
+
+#. translators: %d: HTTP status code returned by the discovery endpoint.
+#: includes/Admin/Settings_Page.php:571
+#, php-format
+msgid "Unexpected response (HTTP %d) — this often means a security plugin or firewall intercepted the request instead of WordPress. Check its firewall/allowlist settings."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:592
+msgid "The endpoint responds with this plugin's expected OAuth sign-in challenge."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:596
+msgid "The endpoint returned HTTP 401 without this plugin's OAuth challenge. A firewall or security plugin may be intercepting the URL."
+msgstr ""
+
+#. translators: %d: HTTP status returned by the MCP endpoint.
+#: includes/Admin/Settings_Page.php:600
+#, php-format
+msgid "Expected this plugin's OAuth challenge, but received HTTP %d. Check that the server is enabled and that your firewall allows the MCP REST route."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:606
+#: templates/admin/diagnostics.php:12
+msgid "MCP endpoint reachable"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:627
+msgid "The MCP URL accepts POST and returns this plugin's expected sign-in challenge. This check runs from your WordPress server; a firewall may treat outside AI apps differently."
+msgstr ""
+
+#. translators: %s: network error returned while checking the MCP URL.
+#: includes/Admin/Settings_Page.php:631
+#, php-format
+msgid "WordPress could not request its MCP URL: %s. Check DNS, HTTPS, and server loopback access."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:635
+msgid "The URL returned HTTP 401 without this plugin's OAuth challenge. A security plugin or firewall may be intercepting the request."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:637
+msgid "POST was denied. Check your MCP IP allowlist and any security plugin, host, or CDN rules blocking POST to /wp-json/bcs-mcp/v1/mcp."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:639
+msgid "POST was rate-limited. Check firewall and security plugin rate limits for the MCP URL."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:641
+msgid "Enable the MCP server, then run the connection test again."
+msgstr ""
+
+#. translators: %d: HTTP status returned by an anonymous POST to the MCP URL.
+#: includes/Admin/Settings_Page.php:645
+#, php-format
+msgid "The MCP URL returned HTTP %d instead of this plugin's sign-in challenge. Check redirects, REST API restrictions, and firewall rules for POST requests."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:651
+#: templates/admin/diagnostics.php:13
+msgid "MCP URL accepts client POST requests"
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:675
+#: includes/Admin/Settings_Page.php:686
+#: templates/admin/diagnostics.php:14
+msgid "Security plugin firewall settings"
+msgstr ""
+
+#. translators: %s: comma-separated list of detected security plugin names.
+#: includes/Admin/Settings_Page.php:679
+#, php-format
+msgid "Detected: %s. These plugins can block AI clients even when every check above passes, because their firewall runs before WordPress and before this plugin gets a chance to respond. If an AI client still can't connect, add an allowlist rule for this site's .well-known, /authorize, /token, /register, and /wp-json/bcs-mcp/* URLs, disable any \"restrict REST API to logged-in users\" setting, and allow the HTTP DELETE method for those URLs."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:688
+msgid "No common security plugin firewall was detected. Host or CDN rules may still affect outside AI apps."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:698
+#: templates/admin/dashboard.php:75
+#: templates/admin/diagnostics.php:15
+msgid "Active AI client sessions"
+msgstr ""
+
+#. translators: %d: number of currently connected AI clients.
+#: includes/Admin/Settings_Page.php:702
+#, php-format
+msgid "%d client currently holds a valid session."
+msgid_plural "%d clients currently hold a valid session."
+msgstr[0] ""
+msgstr[1] ""
+
+#: includes/Admin/Settings_Page.php:703
+msgid "No AI client is currently connected. The checks above only confirm the server is reachable. Open Overview to see active client sessions."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:733
+msgid "Unknown AI app."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:745
+msgid "Enable the MCP server before testing a client."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:753
+msgid "Test started. Ask your AI client to run the read-only tool shown below."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:808
+msgid "Missing client_id."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:812
+msgid "Client disconnected."
+msgstr ""
+
+#: includes/Admin/Settings_Page.php:824
+msgid "Logs cleared."
+msgstr ""
+
+#: includes/Admin/Well_Known_Notice.php:57
+msgid "OAuth discovery requires pretty permalinks."
+msgstr ""
+
+#. translators: %s: literal URL path code
+#: includes/Admin/Well_Known_Notice.php:60
+#, php-format
+msgid "WordPress is currently set to Plain permalinks. This plugin serves its OAuth endpoints (%s and others) from the domain root via rewrite rules, which don't fire on Plain. AI clients can't complete a connection until this changes."
+msgstr ""
+
+#: includes/Admin/Well_Known_Notice.php:63
+msgid "The fix takes 10 seconds: open Settings → Permalinks, choose any option except Plain, and Save Changes."
+msgstr ""
+
+#: includes/Admin/Well_Known_Notice.php:65
+msgid "Fix in Permalink Settings"
+msgstr ""
+
+#: includes/Admin/Well_Known_Notice.php:74
+msgid "OAuth discovery is being blocked at the Sucuri firewall edge."
+msgstr ""
+
+#. translators: %s: literal URL path code
+#: includes/Admin/Well_Known_Notice.php:77
+#, php-format
+msgid "Sucuri / CloudProxy is intercepting %s and returning a 404 before your site receives the request. This is an edge-CDN configuration change, not a WordPress or host-server setting."
+msgstr ""
+
+#: includes/Admin/Well_Known_Notice.php:80
+msgid "In your Sucuri firewall dashboard, add /.well-known/*, /authorize, /token, and /register to Allow URL Paths."
+msgstr ""
+
+#: includes/Admin/Well_Known_Notice.php:83
+msgid "OAuth discovery is being blocked before WordPress sees it."
+msgstr ""
+
+#. translators: %s: literal URL path code
+#: includes/Admin/Well_Known_Notice.php:86
+#, php-format
+msgid "%s is 404ing before WordPress ever sees the request. Usually your host or CDN blocking dot-prefixed paths by default — but an active security plugin's own firewall can do this too."
+msgstr ""
+
+#: includes/Admin/Well_Known_Notice.php:92
+msgid "OAuth discovery is being served as HTML instead of JSON."
+msgstr ""
+
+#. translators: %s: literal URL path code
+#: includes/Admin/Well_Known_Notice.php:95
+#, php-format
+msgid "%s returned an HTML document instead of JSON. Another plugin (often a membership/login plugin) or your theme is intercepting the request and serving its own page. AI clients require JSON here and will fail to connect."
+msgstr ""
+
+#: includes/Admin/Well_Known_Notice.php:98
+msgid "Check any membership/access-control plugin for an \"unrestricted URLs\" list and add the OAuth paths to it, then re-save Permalinks. If unsure, deactivate other plugins one at a time to find the culprit."
+msgstr ""
+
+#: includes/Admin/Well_Known_Notice.php:116
+msgid "OAuth registration may be blocked by your web server."
+msgstr ""
+
+#. translators: 1: literal URL path code, 2: literal URL path code
+#: includes/Admin/Well_Known_Notice.php:119
+#, php-format
+msgid "Your web server is redirecting %1$s to %2$s with a 301. OAuth clients don't follow 301 redirects on POST requests, so the AI client's registration request dies before it reaches this plugin. This is a web-server config issue (nginx, Apache mod_dir, or .htaccess canonicalization), not a plugin setting."
+msgstr ""
+
+#: includes/Admin/Well_Known_Notice.php:123
+msgid "Ask your host to disable trailing-slash redirects for /register, /token, and /authorize, or add explicit rewrite rules that skip canonicalization for those exact paths."
+msgstr ""
+
+#: includes/Admin/Well_Known_Notice.php:160
+msgid "Allowlist /.well-known/*, /authorize, /token, and /register with your host or CDN."
+msgstr ""
+
+#: includes/Admin/Well_Known_Notice.php:163
+msgid "No WordPress setting can fix this."
+msgstr ""
+
+#. translators: %s: comma-separated list of detected security plugin names, each wrapped in <strong>.
+#: includes/Admin/Well_Known_Notice.php:172
+#, php-format
+msgid "Also check %s's firewall settings for the same URLs — it can block requests just as early as a host or CDN."
+msgstr ""
+
+#: includes/Admin/Well_Known_Notice.php:336
+msgid "You do not have permission to re-check OAuth discovery."
+msgstr ""
+
+#: includes/Admin/Well_Known_Notice.php:365
+msgid "Re-check now"
+msgstr ""
+
+#: includes/Admin/Well_Known_Notice.php:367
+msgid "Dismiss"
+msgstr ""
+
+#: includes/MCP/Change_Recorder.php:625
+msgid "Status restored by undo."
+msgstr ""
+
+#. translators: %s: tool name, e.g. wp_delete_post
+#: includes/MCP/Server.php:1582
+#, php-format
+msgid "This action (\"%s\") is destructive and was not performed. Re-run this exact tool call with an additional \"confirm\": true argument to proceed."
+msgstr ""
+
+#: includes/MCP/Server.php:4335
+msgid "Order created through the MCP connector by an AI client."
+msgstr ""
+
+#: includes/OAuth/Server.php:132
+msgid "Unknown client_id."
+msgstr ""
+
+#: includes/OAuth/Server.php:132
+#: includes/OAuth/Server.php:135
+#: includes/OAuth/Server.php:157
+#: includes/OAuth/Server.php:409
+msgid "Authorization Error"
+msgstr ""
+
+#: includes/OAuth/Server.php:135
+msgid "Invalid redirect_uri."
+msgstr ""
+
+#: includes/OAuth/Server.php:157
+msgid "Your account does not have permission to connect AI clients to this site. Ask a site administrator for help."
+msgstr ""
+
+#: includes/OAuth/Server.php:188
+msgid "Security check failed."
+msgstr ""
+
+#: includes/OAuth/Server.php:201
+msgid "Unknown client."
+msgstr ""
+
+#: includes/OAuth/Server.php:203
+msgid "Invalid redirect URI."
+msgstr ""
+
+#: includes/OAuth/Server.php:209
+msgid "Not authenticated."
+msgstr ""
+
+#: includes/OAuth/Token_Store.php:431
+#: templates/admin/partials/connected-client-row.php:4
+#: templates/admin/partials/connection-wizard.php:61
+msgid "Unknown client"
+msgstr ""
+
+#: templates/admin/authorize.php:15
+msgid "Authorize Access"
+msgstr ""
+
+#: templates/admin/authorize.php:33
+msgid "Connect this AI client?"
+msgstr ""
+
+#. translators: %s: Name of the OAuth client/application requesting access.
+#: templates/admin/authorize.php:39
+#, php-format
+msgid "%s is requesting access to your WordPress site."
+msgstr ""
+
+#. translators: 1: AI product name such as Claude, 2: domain name the access would be sent to.
+#: templates/admin/authorize.php:51
+#, php-format
+msgid "Warning: this client calls itself %1$s, but it would send access to %2$s, which is not a %1$s address. Do not approve it unless you set up this client yourself."
+msgstr ""
+
+#. translators: %s: domain name the authorization is sent to after approval.
+#: templates/admin/authorize.php:63
+#, php-format
+msgid "After you approve, access is sent to: %s"
+msgstr ""
+
+#: templates/admin/authorize.php:82
+msgid "This will allow"
+msgstr ""
+
+#: templates/admin/authorize.php:86
+msgid "Read and write posts, pages, and media"
+msgstr ""
+
+#: templates/admin/authorize.php:90
+msgid "Manage categories, tags, and menus"
+msgstr ""
+
+#: templates/admin/authorize.php:94
+msgid "Use tools allowed by your WordPress account"
+msgstr ""
+
+#: templates/admin/authorize.php:99
+msgid "Site content and data returned by the tools this client calls will be sent to the AI service behind it and handled under that provider's terms and privacy policy."
+msgstr ""
+
+#: templates/admin/authorize.php:100
+msgid "Only approve a client you trust. You can disconnect it later from Connection health."
+msgstr ""
+
+#: templates/admin/authorize.php:113
+#: templates/admin/logs.php:213
+msgid "Cancel"
+msgstr ""
+
+#: templates/admin/authorize.php:116
+msgid "Allow connection"
+msgstr ""
+
+#: templates/admin/dashboard.php:59
+#: templates/admin/dashboard.php:624
+#: templates/admin/diagnostics.php:8
+#: templates/admin/diagnostics.php:52
+msgid "Server enabled"
+msgstr ""
+
+#: templates/admin/dashboard.php:64
+msgid "HTTPS active"
+msgstr ""
+
+#: templates/admin/dashboard.php:69
+#: templates/admin/diagnostics.php:10
+msgid "Pretty permalinks"
+msgstr ""
+
+#: templates/admin/dashboard.php:624
+#: templates/admin/diagnostics.php:52
+msgid "Server disabled"
+msgstr ""
+
+#: templates/admin/dashboard.php:642
+msgid "Your MCP server is turned off"
+msgstr ""
+
+#: templates/admin/dashboard.php:643
+msgid "AI clients cannot connect until you enable the server in Connect & settings."
+msgstr ""
+
+#: templates/admin/dashboard.php:646
+msgid "Ready to connect your first AI client"
+msgstr ""
+
+#: templates/admin/dashboard.php:647
+msgid "Add this endpoint to Claude, ChatGPT, Cursor, or another MCP client, then approve the connection."
+msgstr ""
+
+#. translators: %s: number of connected AI clients.
+#: templates/admin/dashboard.php:651
+#, php-format
+msgid "Live — %s AI client connected"
+msgid_plural "Live — %s AI clients connected"
+msgstr[0] ""
+msgstr[1] ""
+
+#: templates/admin/dashboard.php:652
+msgid "Your site is accepting MCP requests. Every call is checked against the connected user's WordPress permissions."
+msgstr ""
+
+#: templates/admin/dashboard.php:661
+#: templates/admin/settings.php:40
+msgid "Offline"
+msgstr ""
+
+#: templates/admin/dashboard.php:663
+msgid "Online · waiting for a client"
+msgstr ""
+
+#: templates/admin/dashboard.php:665
+#: templates/admin/settings.php:39
+msgid "Online"
+msgstr ""
+
+#: templates/admin/dashboard.php:672
+msgid "MCP endpoint"
+msgstr ""
+
+#: templates/admin/dashboard.php:675
+msgid "Copy MCP endpoint"
+msgstr ""
+
+#: templates/admin/dashboard.php:681
+msgid "Quick actions"
+msgstr ""
+
+#: templates/admin/dashboard.php:685
+msgid "Enable the server"
+msgstr ""
+
+#: templates/admin/dashboard.php:685
+msgid "Start setup"
+msgstr ""
+
+#: templates/admin/dashboard.php:685
+msgid "Connect another app"
+msgstr ""
+
+#: templates/admin/dashboard.php:686
+msgid "Guided steps for each AI client"
+msgstr ""
+
+#: templates/admin/dashboard.php:692
+msgid "Check connection"
+msgstr ""
+
+#: templates/admin/dashboard.php:693
+msgid "HTTPS, OAuth and firewall checks"
+msgstr ""
+
+#: templates/admin/dashboard.php:699
+msgid "View activity"
+msgstr ""
+
+#: templates/admin/dashboard.php:700
+msgid "Every tool call, filterable and exportable"
+msgstr ""
+
+#: templates/admin/dashboard.php:710
+msgid "Calls today"
+msgstr ""
+
+#: templates/admin/dashboard.php:714
+msgid "No calls today"
+msgstr ""
+
+#. translators: %d: success percentage.
+#: templates/admin/dashboard.php:714
+#, php-format
+msgid "%d%% of today's calls succeeded"
+msgstr ""
+
+#. translators: %s: number of successful calls.
+#: templates/admin/dashboard.php:718
+#, php-format
+msgid "%s succeeded"
+msgstr ""
+
+#. translators: %s: number of failed calls.
+#: templates/admin/dashboard.php:719
+#, php-format
+msgid "%s failed"
+msgstr ""
+
+#: templates/admin/dashboard.php:724
+msgid "Calls, last 90 days"
+msgstr ""
+
+#. translators: %s: number of calls in the last 7 days.
+#: templates/admin/dashboard.php:728
+#, php-format
+msgid "%s in the last 7 days"
+msgstr ""
+
+#: templates/admin/dashboard.php:732
+msgid "Connected clients"
+msgstr ""
+
+#: templates/admin/dashboard.php:736
+msgid "Manage connections"
+msgstr ""
+
+#: templates/admin/dashboard.php:740
+msgid "Available tools"
+msgstr ""
+
+#: templates/admin/dashboard.php:744
+#: templates/admin/dashboard.php:922
+msgid "Browse tools"
+msgstr ""
+
+#: templates/admin/dashboard.php:756
+msgid "Activity, last 7 days"
+msgstr ""
+
+#: templates/admin/dashboard.php:760
+#: templates/admin/logs.php:138
+msgid "Succeeded"
+msgstr ""
+
+#: templates/admin/dashboard.php:766
+msgid "No tool calls in the last 7 days. Activity will appear here once an AI client starts using your site."
+msgstr ""
+
+#: templates/admin/dashboard.php:768
+msgid "Tool calls per day"
+msgstr ""
+
+#. translators: 1: date, 2: succeeded count, 3: failed count.
+#: templates/admin/dashboard.php:774
+#, php-format
+msgid "%1$s: %2$d succeeded, %3$d failed"
+msgstr ""
+
+#: templates/admin/dashboard.php:779
+#: templates/admin/logs.php:140
+msgid "Today"
+msgstr ""
+
+#: templates/admin/dashboard.php:791
+msgid "Setup Health"
+msgstr ""
+
+#: templates/admin/dashboard.php:796
+msgid "All good"
+msgstr ""
+
+#. translators: 1: Number of setup checks currently passing. 2: Total number of setup checks.
+#: templates/admin/dashboard.php:799
+#, php-format
+msgid "%1$d/%2$d ready"
+msgstr ""
+
+#: templates/admin/dashboard.php:821
+msgid "Fix"
+msgstr ""
+
+#: templates/admin/dashboard.php:839
+msgid "Recent Activity"
+msgstr ""
+
+#: templates/admin/dashboard.php:842
+msgid "View all"
+msgstr ""
+
+#: templates/admin/dashboard.php:850
+msgid "No activity yet. Connect an AI client to get started."
+msgstr ""
+
+#: templates/admin/dashboard.php:881
+msgid "Most Used Tools"
+msgstr ""
+
+#: templates/admin/dashboard.php:888
+msgid "No tool calls yet."
+msgstr ""
+
+#: templates/admin/dashboard.php:917
+msgid "Explore available tools"
+msgstr ""
+
+#. Translators: %1$d is the number of tools and %2$d is the number of categories.
+#: templates/admin/dashboard.php:919
+#, php-format
+msgid "%1$d tools in %2$d categories"
+msgstr ""
+
+#: templates/admin/dashboard.php:931
+msgid "WordPress Tools"
+msgstr ""
+
+#. translators: 1: Total number of tools. 2: Number of tool categories.
+#: templates/admin/dashboard.php:934
+#, php-format
+msgid "%1$d tools across %2$d categories — callable by any connected AI client."
+msgstr ""
+
+#: templates/admin/dashboard.php:938
+msgid "Search tools…"
+msgstr ""
+
+#: templates/admin/dashboard.php:943
+msgid "Expand all"
+msgstr ""
+
+#: templates/admin/dashboard.php:947
+msgid "No tools match your search."
+msgstr ""
+
+#: templates/admin/dashboard.php:960
+msgid "tools"
+msgstr ""
+
+#: templates/admin/dashboard.php:962
+msgid "requires plugin"
+msgstr ""
+
+#: templates/admin/dashboard.php:985
+msgid "Tools for WooCommerce, ACF, Elementor, Bricks, Divi, forms plugins, MemberPress, LearnDash, Easy Digital Downloads, Redirection, UpdraftPlus, FluentCRM, BuddyPress, and The Events Calendar only appear when the matching plugin is active on your site."
+msgstr ""
+
+#: templates/admin/diagnostics.php:8
+msgid "The toggle in Settings."
+msgstr ""
+
+#: templates/admin/diagnostics.php:9
+msgid "HTTPS"
+msgstr ""
+
+#: templates/admin/diagnostics.php:9
+msgid "Required by OAuth and most AI clients."
+msgstr ""
+
+#: templates/admin/diagnostics.php:10
+msgid "Plain permalinks can make REST routes unreliable."
+msgstr ""
+
+#: templates/admin/diagnostics.php:11
+msgid "OAuth discovery reachable"
+msgstr ""
+
+#: templates/admin/diagnostics.php:11
+msgid "Confirms rewrite rules were flushed and nothing is blocking the request before it reaches WordPress."
+msgstr ""
+
+#: templates/admin/diagnostics.php:12
+msgid "Confirms the MCP REST route returns its expected OAuth challenge to an unauthenticated request."
+msgstr ""
+
+#: templates/admin/diagnostics.php:13
+msgid "Checks the request method AI apps use for tool calls and detects common firewall or REST API blocks."
+msgstr ""
+
+#: templates/admin/diagnostics.php:14
+msgid "Flags Wordfence, All In One WP Security, and similar plugins whose firewall can block AI clients even when every other check passes."
+msgstr ""
+
+#: templates/admin/diagnostics.php:15
+msgid "Whether any AI client currently holds a valid session — separate from whether the server is merely reachable."
+msgstr ""
+
+#: templates/admin/diagnostics.php:45
+#: templates/admin/partials/connection-wizard.php:19
+#: templates/admin/partials/page-nav.php:7
+msgid "Connection health"
+msgstr ""
+
+#: templates/admin/diagnostics.php:98
+msgid "of"
+msgstr ""
+
+#: templates/admin/diagnostics.php:113
+msgid "Can AI clients reach your site?"
+msgstr ""
+
+#: templates/admin/diagnostics.php:117
+msgid "Run a test to check that your site is ready for AI clients."
+msgstr ""
+
+#: templates/admin/diagnostics.php:135
+msgid "Run connection test"
+msgstr ""
+
+#: templates/admin/diagnostics.php:138
+msgid "Test from an AI app"
+msgstr ""
+
+#: templates/admin/diagnostics.php:148
+msgid "Check results"
+msgstr ""
+
+#: templates/admin/diagnostics.php:150
+msgid "Problems are listed first, each with what it means and how to fix it."
+msgstr ""
+
+#: templates/admin/diagnostics.php:174
+msgid "No results yet"
+msgstr ""
+
+#: templates/admin/diagnostics.php:175
+msgid "Run the connection test to see which checks pass and what needs attention."
+msgstr ""
+
+#: templates/admin/diagnostics.php:188
+msgid "What the test covers"
+msgstr ""
+
+#: templates/admin/diagnostics.php:190
+msgid "Each connection test runs these checks. Hover a check to see what it verifies."
+msgstr ""
+
+#: templates/admin/diagnostics.php:202
+msgid "Checks run from your own server. To confirm an outside AI app can connect, send a test call from Connect & settings."
+msgstr ""
+
+#: templates/admin/diagnostics.php:209
+msgid "Firewall allowlist"
+msgstr ""
+
+#: templates/admin/diagnostics.php:211
+msgid "If a security plugin, host, or CDN blocks AI clients, allow these paths (GET, POST, DELETE and OPTIONS) and exclude them from page caching."
+msgstr ""
+
+#: templates/admin/diagnostics.php:214
+msgid "Paths to allowlist"
+msgstr ""
+
+#: templates/admin/diagnostics.php:218
+msgid "Copy paths"
+msgstr ""
+
+#: templates/admin/diagnostics.php:220
+msgid "Also make sure POST requests to /register and /token are not redirected, for example by a trailing-slash rule."
+msgstr ""
+
+#: templates/admin/logs.php:97
+msgid "entries"
+msgstr ""
+
+#: templates/admin/logs.php:104
+msgid "Export CSV"
+msgstr ""
+
+#: templates/admin/logs.php:118
+msgid "Saved entries"
+msgstr ""
+
+#: templates/admin/logs.php:122
+msgid "Success rate, 7 days"
+msgstr ""
+
+#: templates/admin/logs.php:126
+msgid "Errors, last 24 hours"
+msgstr ""
+
+#: templates/admin/logs.php:130
+msgid "Most active client, 7 days"
+msgstr ""
+
+#: templates/admin/logs.php:136
+msgid "Quick filters"
+msgstr ""
+
+#: templates/admin/logs.php:137
+msgid "All activity"
+msgstr ""
+
+#: templates/admin/logs.php:143
+msgid "Find activity"
+msgstr ""
+
+#: templates/admin/logs.php:144
+msgid "Search by tool, client, status, or date."
+msgstr ""
+
+#: templates/admin/logs.php:150
+msgid "Tool name"
+msgstr ""
+
+#: templates/admin/logs.php:153
+msgid "e.g. wp_get_posts"
+msgstr ""
+
+#: templates/admin/logs.php:154
+msgid "Clear search"
+msgstr ""
+
+#: templates/admin/logs.php:163
+#: templates/admin/logs.php:244
+msgid "Client"
+msgstr ""
+
+#: templates/admin/logs.php:165
+msgid "All clients"
+msgstr ""
+
+#: templates/admin/logs.php:172
+#: templates/admin/logs.php:245
+msgid "Status"
+msgstr ""
+
+#: templates/admin/logs.php:174
+msgid "All"
+msgstr ""
+
+#: templates/admin/logs.php:180
+msgid "From"
+msgstr ""
+
+#: templates/admin/logs.php:187
+msgid "To"
+msgstr ""
+
+#: templates/admin/logs.php:198
+msgid "Clear"
+msgstr ""
+
+#: templates/admin/logs.php:211
+msgid "Delete selected"
+msgstr ""
+
+#: templates/admin/logs.php:219
+msgid "Tool activity"
+msgstr ""
+
+#: templates/admin/logs.php:220
+msgid "Review what each client requested and open an entry for its details."
+msgstr ""
+
+#: templates/admin/logs.php:222
+msgid "Saved for 90 days"
+msgstr ""
+
+#: templates/admin/logs.php:229
+msgid "No results match your filters."
+msgstr ""
+
+#: templates/admin/logs.php:229
+msgid "Clear filters"
+msgstr ""
+
+#: templates/admin/logs.php:231
+msgid "No activity logged yet."
+msgstr ""
+
+#: templates/admin/logs.php:242
+msgid "Time"
+msgstr ""
+
+#: templates/admin/logs.php:243
+msgid "Tool / Action"
+msgstr ""
+
+#: templates/admin/logs.php:269
+msgid "Actions"
+msgstr ""
+
+#. translators: %s: human-readable time difference, e.g. "5 hours".
+#: templates/admin/logs.php:285
+#, php-format
+msgid "%s ago"
+msgstr ""
+
+#: templates/admin/logs.php:309
+msgid "View"
+msgstr ""
+
+#. translators: %s: date and time until which the change can be undone.
+#: templates/admin/logs.php:313
+#, php-format
+msgid "Can be undone until %s"
+msgstr ""
+
+#: templates/admin/logs.php:329
+msgid "Show"
+msgstr ""
+
+#: templates/admin/logs.php:335
+msgid "per page"
+msgstr ""
+
+#: templates/admin/logs.php:378
+msgid "Manage saved activity"
+msgstr ""
+
+#: templates/admin/logs.php:380
+msgid "Logs are kept for 90 days. Clearing them removes all saved activity entries."
+msgstr ""
+
+#: templates/admin/logs.php:381
+msgid "Clear all activity"
+msgstr ""
+
+#: templates/admin/logs.php:391
+msgid "Log Entry Details"
+msgstr ""
+
+#: templates/admin/logs.php:392
+msgid "Close"
+msgstr ""
+
+#: templates/admin/partials/connected-client-row.php:10
+msgid "Time unavailable"
+msgstr ""
+
+#: templates/admin/partials/connected-client-row.php:15
+msgid "Active"
+msgstr ""
+
+#: templates/admin/partials/connected-client-row.php:18
+msgid "Connected:"
+msgstr ""
+
+#: templates/admin/partials/connected-client-row.php:21
+msgid "Disconnect"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:4
+msgid "Use my WordPress MCP connection to call wp_get_site_info. Do not change anything on the site. Tell me the site name returned by the tool."
+msgstr ""
+
+#. translators: %s is a link to the Connection health page.
+#: templates/admin/partials/connection-wizard.php:22
+#, php-format
+msgid "If your AI app cannot connect, run %s. If that test passes but the app still fails, check your security plugin or host firewall block log for this MCP URL."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:34
+msgid "AI connections"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:34
+msgid "Connection setup"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:35
+msgid "Your AI connections"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:35
+msgid "Connect an AI client"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:36
+msgid "Your WordPress site is ready to use with your connected AI apps."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:36
+msgid "Choose the app you use, follow its connection steps, then send a test message in that app."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:46
+msgid "Connection complete"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:47
+msgid "Site connected"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:48
+msgid "You can now use this WordPress site from your connected AI apps."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:52
+#: templates/admin/partials/connection-wizard.php:287
+msgid "Connected AI apps"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:64
+msgid "Connected"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:69
+msgid "Connect another AI app"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:73
+msgid "Connection steps"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:76
+msgid "Choose app"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:76
+msgid "Pick your AI app"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:77
+msgid "Add this site"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:77
+msgid "Paste the URL & approve"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:78
+msgid "Verify"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:78
+msgid "Send a test message"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:85
+msgid "Completed"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:94
+msgid "Step 1"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:95
+msgid "Choose your AI app"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:96
+msgid "Click the app you use. Its exact setup steps open next."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:99
+msgid "Local site:"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:99
+msgid "Claude, ChatGPT, and Claude Desktop connect from the internet and cannot open this localhost URL. Use Cursor on this computer, or use a public HTTPS WordPress URL."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:101
+msgid "AI client"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:102
+msgid "Web connector"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:102
+msgid "Custom MCP app"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:102
+msgid "Editor client"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:102
+msgid "Desktop connector"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:109
+msgid "Selected app"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:111
+msgid "Continue to see the setup instructions for this app."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:117
+msgid "Step 2"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:118
+msgid "Add this site to your AI app"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:119
+msgid "Copy the URL, open your app, and follow the short checklist."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:121
+msgid "Instructions for"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:123
+msgid "Your site URL for the AI app"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:126
+#: templates/admin/partials/connection-wizard.php:272
+msgid "Copy URL"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:131
+msgid "Claude.ai setup"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:132
+msgid "Connect WordPress to Claude"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:133
+msgid "Follow these steps in Claude, then return here to verify the connection."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:136
+#: templates/admin/partials/connection-wizard.php:189
+msgid "Copy the WordPress MCP URL above."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:137
+msgid "In Claude, open Customize → Connectors. Click +, then Add custom connector. Paste the URL and click Add."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:138
+msgid "Click Connect for the new connector. Sign in to WordPress and approve access when asked."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:139
+msgid "Open a new Claude chat. Click + → Connectors and turn on your WordPress connector for that chat."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:142
+msgid "On a Team or Enterprise plan, a workspace owner must add the custom connector in Organization settings → Connectors first."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:143
+msgid "Copy URL and open Claude"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:144
+msgid "Claude connector instructions"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:148
+msgid "ChatGPT setup"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:149
+msgid "Create a WordPress app in ChatGPT"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:150
+msgid "Create the app, approve WordPress access, and select it in a new chat."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:152
+msgid "Requires ChatGPT Business, Enterprise, or Edu on the web, with permission to create custom apps."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:154
+msgid "Ask a workspace admin to enable developer mode. If you have permission, turn it on in Settings → Apps → Advanced Settings."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:155
+msgid "Copy the WordPress MCP URL above. In ChatGPT, open Settings → Apps → Create (or Workspace settings → Apps → Create if you are an admin)."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:156
+msgid "Enter a name and the copied MCP URL, then choose OAuth for authentication. Click Scan Tools."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:157
+msgid "When WordPress opens, sign in and approve access. Wait for the tool scan to finish, then click Create."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:158
+msgid "Start a new ChatGPT chat and select the new app from the tools menu before sending a message."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:161
+msgid "Copy URL and open ChatGPT Apps"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:162
+msgid "ChatGPT MCP app instructions"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:166
+msgid "Cursor setup"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:167
+msgid "Add WordPress to Cursor"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:168
+msgid "Use the configuration below to add this site as a Cursor MCP server."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:171
+msgid "Copy the ready-made Cursor configuration below."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:172
+msgid "In Cursor, open Customize → MCP. Open your personal MCP configuration file and paste the copied text into it. If it already lists servers, add only the WordPress entry inside mcpServers."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:173
+msgid "Save the file. In Cursor, find the WordPress server, click Connect or sign in if shown, and approve access in WordPress."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:174
+msgid "Open Cursor chat in Agent mode. Make sure WordPress tools are enabled and approve the read-only test call if Cursor asks."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:177
+msgid "Cursor MCP configuration"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:179
+msgid "Copy Cursor configuration"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:180
+msgid "Cursor MCP instructions"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:184
+msgid "Claude Desktop setup"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:185
+msgid "Connect WordPress to Claude Desktop"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:186
+msgid "Add this site as a remote connector and enable it in your chat."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:190
+msgid "In Claude Desktop, open Customize → Connectors. Click +, then Add custom connector. Paste the URL and click Add."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:191
+msgid "Click Connect, sign in to WordPress, and approve access."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:192
+msgid "Open a new chat. Click + → Connectors and turn on your WordPress connector."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:195
+msgid "Claude Desktop remote connectors still reach WordPress through Anthropic servers, so localhost URLs will not work."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:196
+msgid "Copy URL and open Claude Connectors"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:197
+msgid "Claude Desktop connector instructions"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:203
+msgid "Step 3"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:204
+msgid "Verify your connection"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:205
+msgid "Three quick actions confirm that your AI app can reach this site."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:212
+msgid "Copy the test message"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:213
+msgid "It only reads your site name. Nothing on your site is changed."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:215
+msgid "Read-only test prompt"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:216
+msgid "Copy message"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:223
+msgid "Start listening on this page"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:224
+msgid "This page waits up to 30 seconds for your AI app to call WordPress."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:225
+msgid "Start verification"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:231
+msgid "Send the message in your AI app"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:232
+msgid "Paste it into a new chat with your WordPress connection turned on, press Send, and approve the tool call if asked."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:240
+msgid "Result"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:242
+msgid "The result appears here as soon as your AI app calls WordPress."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:243
+msgid "Check again"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:247
+msgid "Never paste an OAuth token or password here or in the chat."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:252
+msgid "Previous"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:259
+msgid "Connection details"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:264
+msgid "Your MCP endpoint"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:265
+msgid "Paste this URL into your AI app"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:275
+msgid "Endpoint details"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:276
+msgid "OAuth 2.0 + PKCE"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:277
+msgid "Streamable HTTP"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:278
+msgid "No API key needed"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:280
+msgid "After pasting the URL in your app, sign in to WordPress and approve access when asked."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:288
+msgid "Apps that can use this site right now"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:292
+msgid "No AI apps connected yet. Connect an app to see its details here."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:305
+msgid "Optional safeguards for AI access"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:313
+msgid "Ask before destructive actions"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:314
+msgid "Require the AI app to confirm before it deletes content or users."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:320
+msgid "Restrict by IP address"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:320
+msgid "On — only listed addresses can connect"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:320
+msgid "Off — any address can connect"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:324
+msgid "Allowed IP addresses"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:326
+msgid "Leave empty to allow any address. When set, only these IPv4/IPv6 addresses or IPv4 CIDR ranges can call the MCP endpoint. Hosted AI apps connect from their provider's servers, so only use this if you know those addresses or run a local client."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:327
+msgid "Save IP list"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:332
+msgid "Disconnect all AI apps"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:332
+msgid "Revoke every connection at once"
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:336
+msgid "Revokes all tokens and clears registered clients. Each client will need to connect again."
+msgstr ""
+
+#: templates/admin/partials/connection-wizard.php:339
+msgid "Disconnect all clients"
+msgstr ""
+
+#: templates/admin/partials/page-nav.php:6
+#: templates/admin/settings.php:16
+msgid "Connect & settings"
+msgstr ""
+
+#: templates/admin/partials/page-nav.php:11
+msgid "MCP Connector pages"
+msgstr ""
+
+#: templates/admin/partials/theme-toggle.php:4
+msgid "Toggle dark mode"
+msgstr ""
+
+#: templates/admin/settings.php:29
+msgid "Settings saved successfully."
+msgstr ""
+
+#: templates/admin/settings.php:38
+msgid "MCP Server"
+msgstr ""
